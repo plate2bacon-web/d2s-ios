@@ -3,7 +3,7 @@
 # Uses the workspace's portable Python 3.12, Arm GNU AArch64 GCC, MinGit, and Android Platform-Tools (no WSL2 needed).
 param(
     [Parameter(Position=0, Mandatory=$true)]
-    [ValidateSet("preflight", "build-boot", "inspect-ipsw", "partition-plan", "backup", "flash-iosroot", "flash-boot", "pull-logs", "verify-xnu", "test")]
+    [ValidateSet("preflight", "build-boot", "inspect-ipsw", "partition-plan", "backup", "flash-iosroot", "flash-boot", "pull-logs", "verify-xnu", "fetch-ci", "test")]
     [string]$Action,
 
     [Parameter(ValueFromRemainingArguments=$true)]
@@ -30,5 +30,6 @@ switch ($Action) {
     "build-boot"     { & $Py "$PortRoot\tools\d2s_make_boot.py" @ExtraArgs }
     "inspect-ipsw"   { & $Py "$PortRoot\tools\extract_ipsw_ios165.py" @ExtraArgs }
     "verify-xnu"     { & $Py "$PortRoot\xnu\d2s\stage_d2s_xnu.py" "$WsRoot\upstream\xnu-xnu-8796.141.3" --git $Git --local-verify }
+    "fetch-ci"       { & $Py "$PortRoot\tools\fetch_ci_artifacts.py" @ExtraArgs }
     "test"           { & $Py "$PortRoot\tools\test_d2s_flash_guard.py" }
 }
