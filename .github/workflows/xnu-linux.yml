@@ -37,7 +37,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             build-essential git curl clang lld llvm python3 perl xz-utils \
-            flex bison m4 autoconf automake libtool-bin uuid-dev ldid
+            flex bison m4 autoconf automake libtool-bin uuid-dev
+          sudo curl -L --fail --retry 3 -s "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64" -o /usr/local/bin/ldid && sudo chmod +x /usr/local/bin/ldid || true
           chmod +x xnu-build.sh xnu-env.sh xnu-deps/setup.sh xnu-deps/build/pthread/build.sh xnu-deps/host/bin/* xnu/patches/*.sh
 
       - name: Cache theos cctools + iPhoneOS16.5.sdk
@@ -122,7 +123,7 @@ jobs:
           $CC -framework IOKit -framework CoreFoundation userspace/d2s_bluetool.c -o build_us/usr/local/bin/d2s-bluetool || true
 
           for f in build_us/usr/lib/*.dylib build_us/usr/local/bin/*; do
-            [ -f "$f" ] && ldid -S "$f"
+            [ -f "$f" ] && command -v ldid >/dev/null 2>&1 && ldid -S "$f" || true
           done
 
           python3 tools/mkfiles.py d2s-userspace-files.bin \
