@@ -50,19 +50,29 @@ def inspect_ipsw(ipsw_path: Path, allow_any_16: bool = False) -> dict:
             raise SystemExit(f"[!] IPSW is iOS {ver} ({build}); only iOS 16.x (xnu-8796) is supported.")
 
     # Locate the Customer Erase Install identity for D22AP (iPhone10,3)
+    # Note: On iOS 16.5 (20F66) BuildManifest.plist names cryptex keys 'Cryptex1,SystemOS' and 'Cryptex1,AppOS';
+    # later/custom manifests may also use 'SystemOS' and 'AppOS'. Support both cleanly.
+    def pick_path(manifest: dict, *keys: str) -> str | None:
+        for k in keys:
+            p = manifest.get(k, {}).get("Info", {}).get("Path")
+            if p:
+                return p
+        return None
+
     os_dmg = sysos_dmg = appos_dmg = dt_im4p = None
-    for ident in bm.get("BuildIdentities", []):
-        info = ident.get("Info", {})
-        dev_class = info.get("DeviceClass", "")
-        behavior = info.get("RestoreBehavior", "")
-        if dev_class in ("d22ap", "d221ap") and behavior == "Erase":
-            manifest = ident.get("Manifest", {})
-            os_dmg = manifest.get("OS", {}).get("Info", {}).get("Path")
-            sysos_dmg = manifest.get("SystemOS", {}).get("Info", {}).get("Path")
-            appos_dmg = manifest.get("AppOS", {}).get("Info", {}).get("Path")
-            dt_im4p = manifest.get("DeviceTree", {}).get("Info", {}).get("Path")
-            if os_dmg:
-                break
+    for target_cls in ("d22ap", "d221ap"):
+        for ident in bm.get("BuildIdentities", []):
+            info = ident.get("Info", {})
+            if info.get("DeviceClass") == target_cls and info.get("RestoreBehavior") == "Erase":
+                manifest = ident.get("Manifest", {})
+                os_dmg = pick_path(manifest, "OS")
+                sysos_dmg = pick_path(manifest, "Cryptex1,SystemOS", "SystemOS")
+                appos_dmg = pick_path(manifest, "Cryptex1,AppOS", "AppOS")
+                dt_im4p = pick_path(manifest, "DeviceTree", "RestoreDeviceTree")
+                if os_dmg and sysos_dmg and appos_dmg:
+                    break
+        if os_dmg and sysos_dmg and appos_dmg:
+            break
 
     if not os_dmg or not sysos_dmg or not appos_dmg:
         raise SystemExit(
