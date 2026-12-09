@@ -74,7 +74,9 @@ class AdbRunner:
 
 def validate_device_identity(props: dict[str, str]) -> tuple[bool, str]:
     """Verify every populated property agrees on Exynos Galaxy Note10+ (SM-N975F / d2s)."""
-    model = props.get("ro.product.model", "") or props.get("ro.boot.em.model", "")
+    em_model = props.get("ro.boot.em.model", "")
+    prod_model = props.get("ro.product.model", "")
+    model = em_model or prod_model
     device = props.get("ro.product.device", "") or props.get("ro.build.product", "")
     bl = props.get("ro.boot.bootloader", "")
 
@@ -83,12 +85,14 @@ def validate_device_identity(props: dict[str, str]) -> tuple[bool, str]:
 
     if bl and not bl.startswith("N975F"):
         return False, f"Bootloader '{bl}' is not SM-N975F (Exynos Note10+ Global)"
-    if model and not ("N975F" in model or "Note10+" in model or "Note 10+" in model):
-        return False, f"Model '{model}' is not Galaxy Note10+ SM-N975F"
+    # Note: TWRP ExtremeXT sets ro.product.model='SAMSUNG_d2s' while ro.boot.em.model='SM-N975F'
+    for m in (em_model, prod_model):
+        if m and not any(tok in m for tok in ("N975F", "Note10+", "Note 10+", "SAMSUNG_d2s")):
+            return False, f"Model '{m}' is not Galaxy Note10+ SM-N975F / SAMSUNG_d2s"
     if device and device not in ("d2s", "d2sxx"):
         return False, f"Device codename '{device}' is not 'd2s'"
 
-    return True, f"Verified Galaxy Note10+ (model='{model}', device='{device}', bootloader='{bl}')"
+    return True, f"Verified Galaxy Note10+ (model='{model}', prod='{prod_model}', device='{device}', bootloader='{bl}')"
 
 
 def validate_partition_map(by_name_map: dict[str, str], target_name: str) -> tuple[bool, str, str]:

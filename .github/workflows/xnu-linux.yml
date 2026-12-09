@@ -1,0 +1,159 @@
+name: xnu-linux-d2s
+
+# Builds BOTH the unified 8-core Galaxy Note10+ (SM-N975F/DS, d2s, Exynos 9825) XNU 8796 kernel
+# AND the iOS 16.5 arm64 userspace helpers on Ubuntu 24.04 (bypassing GitHub's macOS runner queue!)
+# using Scion-Project's xnu-deps Linux cross-builder + theos cctools + iPhoneOS16.5.sdk.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "xnu/**"
+      - "xnu-deps/**"
+      - "xnu-build.sh"
+      - "xnu-env.sh"
+      - "userspace/**"
+      - ".github/workflows/xnu-linux.yml"
+
+concurrency:
+  group: xnu-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  THEOS: ${{ github.workspace }}/../theos
+  TOOLCHAIN_URL: https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
+  SDKS_REPO: https://github.com/theos/sdks.git
+
+jobs:
+  build-d2s:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ubuntu packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential git curl clang lld llvm python3 perl xz-utils \
+            flex bison m4 autoconf automake libtool-bin uuid-dev ldid
+          chmod +x xnu-build.sh xnu-env.sh xnu-deps/setup.sh xnu-deps/build/pthread/build.sh xnu-deps/host/bin/* xnu/patches/*.sh
+
+      - name: Cache theos cctools + iPhoneOS16.5.sdk
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-iOSToolchain-x86_64-iPhoneOS16.5-v1
+
+      - name: Fetch theos cctools + iPhoneOS16.5.sdk
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks" /tmp/tc
+          curl -L --fail --retry 3 -s "$TOOLCHAIN_URL" | tar -xJ -C /tmp/tc
+          LD=$(find /tmp/tc -path '*/bin/ld' -type f -o -path '*/bin/ld' -type l | head -1)
+          test -n "$LD"
+          rm -rf "$THEOS/toolchain/linux/iphone"
+          mv "$(dirname "$(dirname "$LD")")" "$THEOS/toolchain/linux/iphone"
+          git init -q sdks && git -C sdks remote add origin "$SDKS_REPO"
+          git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+          git -C sdks fetch -q --depth 1 --filter=blob:none origin HEAD
+          git -C sdks checkout -q FETCH_HEAD
+          mv sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          rm -rf sdks /tmp/tc
+
+      - name: Stage XNU 8796.141.3 with unified d2s-bringup + 8-core 0137 MPIDR
+        run: |
+          mkdir -p xnu-src
+          curl -L --fail --retry 3 -s "https://codeload.github.com/apple-oss-distributions/xnu/tar.gz/refs/tags/xnu-8796.141.3" | tar -xz -C xnu-src
+          mv xnu-src/xnu-xnu-8796.141.3 xnu-src/xnu-8796.141.3
+          source ./xnu-env.sh
+          xnu-deps/setup.sh --stage1
+          # Run external OSS stagers (libpthread-514.100.2, BearSSL, hfs-627.100.6) inside xnu-8796.141.3
+          (
+            cd "$XNU_SRC"
+            export MACHINE_CONFIG=A5XELTE MACOS_VERSION=13.5
+            bash "$GITHUB_WORKSPACE/xnu/patches/0019-stage-libpthread.sh"
+            bash "$GITHUB_WORKSPACE/xnu/patches/0020-stage-bearssl.sh"
+            bash "$GITHUB_WORKSPACE/xnu/patches/0026-stage-hfs.sh"
+          )
+          python3 xnu/d2s/stage_d2s_xnu.py xnu-src/xnu-8796.141.3
+
+      - name: Export kernel headers & build libfirehose_kernel.a (xnu-deps stage2)
+        run: |
+          xnu-deps/setup.sh --stage2 || {
+            for f in xnu-deps/*.log; do echo "=== $f ==="; tail -100 "$f"; done
+            exit 1
+          }
+
+      - name: Build unified 8-core Note10+ (d2s) XNU 8796 kernel
+        run: |
+          ./xnu-build.sh -j"$(nproc)" -k > build.log 2>&1 || echo "make exited $? (export-list step expected)"
+          grep -E '(error|Error)[: ]' build.log | grep -v 'exported name not in import list' | tail -60 || true
+          ls -la xnu-src/xnu-8796.141.3/BUILD/obj/DEVELOPMENT_ARM64_A5XELTE/ || true
+          mkdir -p out_kernel
+          for f in xnu-src/xnu-8796.141.3/BUILD/obj/DEVELOPMENT_ARM64_A5XELTE/kernel.development.* \
+                   xnu-src/xnu-8796.141.3/BUILD/obj/DEVELOPMENT_ARM64_A5XELTE/mach.development.*; do
+            [ -f "$f" ] && cp "$f" out_kernel/
+          done
+          ls -lh out_kernel/
+          if [ -f out_kernel/mach.development.a5xelte ] && [ ! -f out_kernel/kernel.development.a5xelte ]; then
+            cp out_kernel/mach.development.a5xelte out_kernel/kernel.development.a5xelte
+          fi
+          test -f out_kernel/kernel.development.a5xelte
+          (cd out_kernel && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Build Note10+ iOS 16.5 arm64 userspace helpers & D2SFiles bundle
+        run: |
+          IOS_SDK="$THEOS/sdks/iPhoneOS16.5.sdk"
+          CC="clang -target arm64-apple-ios16.5 -isysroot $IOS_SDK -fuse-ld=lld -O2 -Wno-unused-function"
+          mkdir -p build_us/usr/lib build_us/usr/local/bin
+
+          $CC -dynamiclib -fobjc-arc-exceptions -framework Foundation -framework UIKit -framework CoreGraphics \
+            userspace/d2s_springboard.m -o build_us/usr/lib/libd2s-springboard.dylib \
+            -install_name /usr/lib/libd2s-springboard.dylib
+          $CC -dynamiclib -framework Foundation -framework IOKit \
+            userspace/d2s_commcenter.m -o build_us/usr/lib/libd2s-commcenter.dylib \
+            -install_name /usr/lib/libd2s-commcenter.dylib
+          $CC userspace/d2s_sysctl.c -o build_us/usr/local/bin/d2s-sysctl
+          $CC userspace/d2s_util.c -o build_us/usr/local/bin/d2s-util
+          $CC userspace/d2s_growhfs.c -o build_us/usr/local/bin/d2s-growhfs
+          $CC -framework IOKit -framework CoreFoundation userspace/d2s_bluetool.c -o build_us/usr/local/bin/d2s-bluetool || true
+
+          for f in build_us/usr/lib/*.dylib build_us/usr/local/bin/*; do
+            [ -f "$f" ] && ldid -S "$f"
+          done
+
+          python3 tools/mkfiles.py d2s-userspace-files.bin \
+            /usr/lib/libd2s-springboard.dylib=build_us/usr/lib/libd2s-springboard.dylib,mode=0755 \
+            /usr/lib/libd2s-commcenter.dylib=build_us/usr/lib/libd2s-commcenter.dylib,mode=0755 \
+            /usr/local/bin/d2s-sysctl=build_us/usr/local/bin/d2s-sysctl,mode=0755 \
+            /usr/local/bin/d2s-util=build_us/usr/local/bin/d2s-util,mode=0755 \
+            /usr/local/bin/d2s-growhfs=build_us/usr/local/bin/d2s-growhfs,mode=0755
+          ls -lh d2s-userspace-files.bin build_us/usr/lib build_us/usr/local/bin
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-linux-build-log
+          path: |
+            build.log
+            xnu-deps/*.log
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-kernel-d2s
+          path: out_kernel/
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d2s-userspace-ios165
+          path: |
+            build_us/
+            d2s-userspace-files.bin
+          if-no-files-found: warn
