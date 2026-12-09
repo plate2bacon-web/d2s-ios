@@ -1,0 +1,26 @@
+# Build outputs & intermediate blobs
+*.o
+*.dSYM
+*.ipsw
+*.dmg
+*.sparseimage
+/boot_*.img
+/boot_*.img.sha256
+/kblob_*.bin
+/payload_*.bin
+/stock_boot.img
+/ios16*.img
+/ios16*.img.sha256
+/d2s-userspace-files.bin
+/d2s_smp.adt
+/.tmp_*
+
+# Device dumps, Apple extracts, backups, logs (never commit!)
+/backups/
+/logs/
+/research/
+/work_ipsw_extract/
+/build_us/
+/dxb/
+/out/
+/encrypted_out/

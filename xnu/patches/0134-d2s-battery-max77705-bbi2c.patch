@@ -1,0 +1,290 @@
+diff --git a/bsd/dev/a5xelte_touch.c b/bsd/dev/a5xelte_touch.c
+index d407ec8..0e87640 100644
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -662,7 +662,10 @@ static uint32_t s8ts_scale = 1;          /* boot-arg d2sfb_scale, as AppleCLCD *
+ #define S8TS_EVENT_SIZE         8
+ #define S8TS_LEFT_MASK          0x3fu
+ #endif
+-static vm_offset_t s8ts_i2c, s8ts_alive, s8bat_i2c;
++static vm_offset_t s8ts_i2c, s8ts_alive;
++#if !defined(D2S)
++static vm_offset_t s8bat_i2c;
++#endif
+ static int s8ts_sleep;
+ static int s8ts_native;         /* sweetfb_native: iOS sees the whole panel */
+ static bool s8ts_down[S8TS_FINGERS];
+@@ -972,6 +975,232 @@ s8ts_thread(void *arg, wait_result_t result)
+ 	}
+ }
+ 
++int dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
++    int *external, int *charging, int *full);
++
++#if defined(D2S)
++/*
++ * Galaxy Note 10+ (d2s, Exynos 9825): read-only MAX77705 fuel gauge & charger
++ * via GPIO bit-bang I2C on hsi2c_45's pins (pinctrl@15C30000: SCL gpm12-0
++ * +0x180, SDA gpm13-0 +0x1A0). Safe open-drain state machine adapted from
++ * ios-b1lte B2LBattery.h (BSD-2-Clause) and Jesvi-iOS redwood_max77705.c:
++ * never sends a data byte, verifies released lines high before every edge,
++ * and stops permanently if the bus is held low.
++ */
++#define D2S_CMGP_PA             0x15c30000u
++#define D2S_BATT_SCL            0x180u
++#define D2S_BATT_SDA            0x1a0u
++
++static vm_offset_t d2s_cmgp;
++static bool d2s_batt_dead;
++static bool d2s_batt_stuck;
++
++static uint32_t
++d2s_bb_rd(uint32_t off)
++{
++	return a5touch_read(d2s_cmgp, off);
++}
++
++static void
++d2s_bb_wr(uint32_t off, uint32_t v)
++{
++	a5touch_write(d2s_cmgp, off, v);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++d2s_bb_mode(uint32_t off, uint32_t low)
++{
++	d2s_bb_wr(off, (d2s_bb_rd(off) & ~0xfu) | low);
++	delay(5);
++}
++
++static bool
++d2s_bb_high(uint32_t off)
++{
++	return (d2s_bb_rd(off + 4) & 1u) != 0;
++}
++
++static void
++d2s_bb_scl_rel(void)
++{
++	d2s_bb_mode(D2S_BATT_SCL, 0);
++	for (unsigned i = 0; i < 1000 && !d2s_bb_high(D2S_BATT_SCL); ++i) {
++		delay(1);
++	}
++	if (!d2s_bb_high(D2S_BATT_SCL)) {
++		d2s_batt_stuck = true;
++	}
++}
++
++static bool
++d2s_bb_start(void)
++{
++	d2s_bb_mode(D2S_BATT_SDA, 0);
++	d2s_bb_scl_rel();
++	if (!d2s_bb_high(D2S_BATT_SDA)) {
++		d2s_batt_stuck = true;
++	}
++	if (d2s_batt_stuck) {
++		return false;
++	}
++	d2s_bb_wr(D2S_BATT_SDA, (d2s_bb_rd(D2S_BATT_SDA) & ~0xfu) | 1u);
++	bool seen = d2s_bb_high(D2S_BATT_SCL);
++	delay(5);
++	if (!seen || !d2s_bb_high(D2S_BATT_SCL)) {
++		d2s_batt_stuck = true;
++		return false;
++	}
++	d2s_bb_mode(D2S_BATT_SCL, 1);
++	return true;
++}
++
++static bool
++d2s_bb_put(uint8_t v)
++{
++	for (int i = 7; i >= 0; --i) {
++		bool one = ((v >> i) & 1) != 0;
++		d2s_bb_mode(D2S_BATT_SDA, one ? 0 : 1);
++		d2s_bb_scl_rel();
++		if (one && !d2s_bb_high(D2S_BATT_SDA)) {
++			d2s_batt_stuck = true;
++		}
++		if (d2s_batt_stuck) {
++			return false;
++		}
++		d2s_bb_mode(D2S_BATT_SCL, 1);
++	}
++	d2s_bb_mode(D2S_BATT_SDA, 0);
++	d2s_bb_scl_rel();
++	if (d2s_batt_stuck) {
++		return false;
++	}
++	bool ack = !d2s_bb_high(D2S_BATT_SDA);
++	d2s_bb_mode(D2S_BATT_SCL, 1);
++	return ack;
++}
++
++static uint8_t
++d2s_bb_get(bool more)
++{
++	uint8_t v = 0;
++	d2s_bb_mode(D2S_BATT_SDA, 0);
++	for (unsigned i = 0; i < 8; ++i) {
++		d2s_bb_scl_rel();
++		if (d2s_batt_stuck) {
++			return 0;
++		}
++		v = (uint8_t)((v << 1) | (d2s_bb_high(D2S_BATT_SDA) ? 1u : 0u));
++		d2s_bb_mode(D2S_BATT_SCL, 1);
++	}
++	d2s_bb_mode(D2S_BATT_SDA, more ? 1 : 0);
++	d2s_bb_scl_rel();
++	if (d2s_batt_stuck) {
++		return 0;
++	}
++	d2s_bb_mode(D2S_BATT_SCL, 1);
++	return v;
++}
++
++static bool
++d2s_bb_read(uint8_t addr, uint8_t reg, unsigned len, uint16_t *out)
++{
++	bool ok = d2s_bb_start() && d2s_bb_put((uint8_t)(addr << 1)) &&
++	    d2s_bb_put(reg) && d2s_bb_start() &&
++	    d2s_bb_put((uint8_t)((addr << 1) | 1));
++	uint16_t v = 0;
++	for (unsigned i = 0; ok && i < len; ++i) {
++		v |= (uint16_t)((uint16_t)d2s_bb_get(i + 1 < len) << (8 * i));
++		ok = !d2s_batt_stuck;
++	}
++	if (!d2s_batt_stuck) {
++		d2s_bb_mode(D2S_BATT_SDA, 1);
++		d2s_bb_scl_rel();
++		d2s_bb_mode(D2S_BATT_SDA, 0);
++		if (!d2s_bb_high(D2S_BATT_SDA)) {
++			d2s_batt_stuck = true;
++		}
++	}
++	if (d2s_batt_stuck) {
++		d2s_bb_mode(D2S_BATT_SDA, 0);
++		d2s_bb_mode(D2S_BATT_SCL, 0);
++		return false;
++	}
++	if (!ok) {
++		return false;
++	}
++	*out = v;
++	return true;
++}
++
++int
++dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
++    int *external, int *charging, int *full)
++{
++	uint16_t status = 0, soc = 0, vcell = 0, avg = 0, ok16 = 0, dtls16 = 0;
++	if (d2s_batt_dead) {
++		return -1;
++	}
++	if (!d2s_cmgp) {
++		d2s_cmgp = ml_io_map(D2S_CMGP_PA, 0x1000);
++		if (!d2s_cmgp) {
++			d2s_batt_dead = true;
++			return -1;
++		}
++	}
++	uint32_t scl_con = d2s_bb_rd(D2S_BATT_SCL);
++	uint32_t scl_dat = d2s_bb_rd(D2S_BATT_SCL + 4);
++	uint32_t sda_con = d2s_bb_rd(D2S_BATT_SDA);
++	uint32_t sda_dat = d2s_bb_rd(D2S_BATT_SDA + 4);
++	d2s_batt_stuck = false;
++	d2s_bb_mode(D2S_BATT_SDA, 0);
++	d2s_bb_mode(D2S_BATT_SCL, 0);
++	if (!d2s_bb_high(D2S_BATT_SCL) || !d2s_bb_high(D2S_BATT_SDA)) {
++		d2s_batt_dead = true;
++		printf("D2S BATTERY: bus held low, disabled\n");
++		return -1;
++	}
++	d2s_bb_wr(D2S_BATT_SCL + 4, scl_dat & ~1u);
++	d2s_bb_wr(D2S_BATT_SDA + 4, sda_dat & ~1u);
++
++	bool ok = d2s_bb_read(S8BAT_FG, 0x00, 2, &status) &&
++	    d2s_bb_read(S8BAT_FG, 0x06, 2, &soc) &&
++	    d2s_bb_read(S8BAT_FG, 0x09, 2, &vcell) &&
++	    d2s_bb_read(S8BAT_FG, 0x0b, 2, &avg) &&
++	    d2s_bb_read(S8BAT_CHG, 0xb2, 1, &ok16) &&
++	    d2s_bb_read(S8BAT_CHG, 0xb4, 1, &dtls16);
++
++	if (d2s_batt_stuck) {
++		d2s_batt_dead = true;
++		printf("D2S BATTERY: bus stuck during read, disabled\n");
++		return -1;
++	}
++	if ((scl_con & 0xfu) == 1u) {
++		d2s_bb_wr(D2S_BATT_SCL + 4, scl_dat);
++	}
++	if ((sda_con & 0xfu) == 1u) {
++		d2s_bb_wr(D2S_BATT_SDA + 4, sda_dat);
++	}
++	d2s_bb_wr(D2S_BATT_SCL, scl_con);
++	d2s_bb_wr(D2S_BATT_SDA, sda_con);
++	if (!ok || (status & 8u)) {
++		return -1;
++	}
++	unsigned pct = (unsigned)soc >> 8;
++	unsigned v = (unsigned)vcell * 5u / 64u;
++	if (v < 2500 || v > 4600 || pct > 110) {
++		return -1;
++	}
++	*percent = pct > 100 ? 100 : pct;
++	*mv = v;
++	*ma = (int)((int16_t)avg) * 3125 / 10000;
++	*external = (ok16 & 0x60u) != 0;
++	unsigned state = dtls16 & 0x0fu;
++	*charging = *external && state <= 2;
++	*full = *external && (state == 3 || state == 4);
++	return 0;
++}
++#else
+ static bool
+ s8bat_read16(unsigned addr, uint8_t reg, uint16_t *value)
+ {
+@@ -990,8 +1219,6 @@ s8bat_read16(unsigned addr, uint8_t reg, uint16_t *value)
+  * Charger: INT_OK 0xb2 bit 6 CHGIN_OK; DETAILS_01 0xb4 [3:0] 0-2 charging,
+  * 3-4 done.
+  */
+-int dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
+-    int *external, int *charging, int *full);
+ int
+ dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
+     int *external, int *charging, int *full)
+@@ -1023,6 +1250,7 @@ dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
+ 	*full = *external && (dtls == 3 || dtls == 4);
+ 	return (*mv >= 2800 && *mv <= 4600) ? 0 : -1;
+ }
++#endif
+ 
+ static void
+ dreamlte_touch_start(void)
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 0535b28..c8388c7 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -12,13 +12,18 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+-/* Galaxy S8: MAX77865 fuel gauge (bsd/dev/a5xelte_touch.c). */
++/* Galaxy S8 / Note 10+: Maxim fuel gauge (bsd/dev/a5xelte_touch.c). */
+ extern "C" int dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
+     int *external, int *charging, int *full);
+ static inline int sweet_spmi_init(void) { return -1; }
+ static inline int sweet_spmi_read(unsigned, unsigned, uint8_t *) { return -1; }
++#if defined(D2S)
++#define SWEET_BAT_MAH 4300u
++#else
+ #define SWEET_BAT_MAH 3000u
++#endif
+ #else
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);

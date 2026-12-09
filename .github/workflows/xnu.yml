@@ -1,0 +1,142 @@
+name: xnu-d2s
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_version:
+        description: macOS XNU base (13.5 = xnu-8796.141.3, iOS 16.5 / 16.x ABI)
+        default: "13.5"
+      kernel_config:
+        description: RELEASE / DEVELOPMENT / DEBUG
+        default: DEVELOPMENT
+      machine_config:
+        description: xnu MACHINE_CONFIG (A5XELTE builds Exynos 9825 / d2s board support)
+        default: A5XELTE
+      runner:
+        description: GitHub macOS runner label
+        default: macos-15
+      keep_going:
+        description: make -k (collect all compile errors in one run)
+        default: "false"
+  push:
+    branches: [main, d2s-ios165, d2s-bringup]
+    paths:
+      - "xnu/**"
+      - "userspace/**"
+      - ".github/workflows/xnu.yml"
+
+concurrency:
+  group: xnu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
+  KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  MACHINE_CONFIG: ${{ inputs.machine_config || 'A5XELTE' }}
+
+jobs:
+  kernel:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare darwin-xnu-build with unified d2s staging hook
+        run: |
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          # Copy external OSS staging scripts (libpthread-514.100.2, BearSSL, hfs-627.100.6)
+          cp xnu/patches/0019-stage-libpthread.sh xnu/patches/0020-stage-bearssl.sh xnu/patches/0026-stage-hfs.sh dxb/patches/
+          # Register 9999-stage-d2s.sh so dxb runs our verified unified d2s-bringup + 0137 MPIDR stager
+          cat << 'EOF' > dxb/patches/9999-stage-d2s.sh
+          #!/bin/bash
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/xnu/d2s/stage_d2s_xnu.py" .
+          EOF
+          chmod +x dxb/patches/*.sh
+          # Plain arm64 kernel target flags (safe across Cortex-A55/A75/Mongoose M4)
+          if [ "$MACHINE_CONFIG" = A5XELTE ]; then
+            sed -i '' "s/ARCHS=\"x86_64 arm64e\" VALID_ARCHS=\"x86_64 arm64e\"/ARCHS=arm64 VALID_ARCHS=arm64 OTHER_CFLAGS='-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53 -march=armv8-a+crypto'/" dxb/build.sh
+          else
+            sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+          fi
+          ls -la dxb/patches
+
+      - name: Install host dependencies
+        run: |
+          brew install jq gum bash cmake ninja
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --find iig
+
+      - name: Build XNU 8796 for Galaxy Note10+ (d2s)
+        working-directory: dxb
+        env:
+          MAKEFLAGS: ${{ inputs.keep_going == 'true' && '-k' || '' }}
+        run: bash build.sh
+
+      - name: Collect kernel binary and checksums
+        if: always()
+        run: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          ls -la out
+          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-kernel-d2s
+          path: out/
+          if-no-files-found: warn
+
+  userspace:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Note10+ iOS 16.5 userspace libraries and tools
+        run: |
+          brew install ldid
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC="xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.5 -isysroot $IOS_SDK"
+          mkdir -p build_us/usr/lib build_us/usr/local/bin
+
+          $CC -dynamiclib -O2 -fobjc-arc-exceptions -framework Foundation -framework UIKit \
+            userspace/d2s_springboard.m -o build_us/usr/lib/libd2s-springboard.dylib \
+            -install_name /usr/lib/libd2s-springboard.dylib
+          $CC -dynamiclib -O2 -framework Foundation -framework IOKit \
+            userspace/d2s_commcenter.m -o build_us/usr/lib/libd2s-commcenter.dylib \
+            -install_name /usr/lib/libd2s-commcenter.dylib
+          $CC -O2 userspace/d2s_sysctl.c -o build_us/usr/local/bin/d2s-sysctl
+          $CC -O2 userspace/d2s_util.c -o build_us/usr/local/bin/d2s-util
+          $CC -O2 userspace/d2s_growhfs.c -o build_us/usr/local/bin/d2s-growhfs
+          $CC -O2 -framework IOKit -framework CoreFoundation userspace/d2s_bluetool.c -o build_us/usr/local/bin/d2s-bluetool || true
+
+          for f in build_us/usr/lib/*.dylib build_us/usr/local/bin/*; do
+            [ -f "$f" ] && ldid -S "$f"
+          done
+
+          python3 tools/mkfiles.py d2s-userspace-files.bin \
+            /usr/lib/libd2s-springboard.dylib=build_us/usr/lib/libd2s-springboard.dylib,mode=0755 \
+            /usr/lib/libd2s-commcenter.dylib=build_us/usr/lib/libd2s-commcenter.dylib,mode=0755 \
+            /usr/local/bin/d2s-sysctl=build_us/usr/local/bin/d2s-sysctl,mode=0755 \
+            /usr/local/bin/d2s-util=build_us/usr/local/bin/d2s-util,mode=0755 \
+            /usr/local/bin/d2s-growhfs=build_us/usr/local/bin/d2s-growhfs,mode=0755
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d2s-userspace-ios165
+          path: |
+            build_us/
+            d2s-userspace-files.bin
+          if-no-files-found: warn

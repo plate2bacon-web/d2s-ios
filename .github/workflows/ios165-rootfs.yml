@@ -1,0 +1,86 @@
+name: ios165-rootfs-private
+
+# Builds the iOS 16.5 (20F66) Case-Sensitive Journaled HFS+ RootFS in the cloud on Ubuntu 24.04
+# (so Windows hosts without WSL2 or macOS can build ios16.5-d2s-root.img).
+# Following Scion-Project's s9-installer compliance design:
+# - Requires a secret ROOTFS_PASSPHRASE set in your GitHub repository Secrets.
+# - Fetches the official iPhone X iOS 16.5 (20F66) IPSW directly from Apple's CDN at build time.
+# - Encrypts the compressed output with AES-256-CBC + PBKDF2 before uploading as a split artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: Official Apple CDN URL for iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw (leave blank to resolve via api.ipsw.me)
+        default: ""
+      rootfs_size:
+        description: HFS+ image size (14G or 16G; grown on device with d2s-growhfs)
+        default: "14G"
+      allow_any_16:
+        description: Allow non-16.5 iOS 16.x IPSW URLs (e.g. 16.7.16 20H392)
+        default: "false"
+
+jobs:
+  build-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk space (~60 GB free for IPSW + unpacked APFS + HFS+ image)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Verify ROOTFS_PASSPHRASE secret is configured
+        env:
+          PASS: ${{ secrets.ROOTFS_PASSPHRASE }}
+        run: |
+          if [ -z "$PASS" ]; then
+            echo "::error::Set repository secret ROOTFS_PASSPHRASE before running ios165-rootfs-private (never upload unencrypted Apple IPSW contents)."
+            exit 1
+          fi
+
+      - name: Install apfs-fuse, hfsprogs, zstd, openssl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git fuse3 libfuse3-dev bzip2 libbz2-dev zlib1g-dev xz-utils liblzma-dev libattr1-dev hfsprogs rsync zstd jq curl
+          git clone --depth 1 --recurse-submodules https://github.com/sgan81/apfs-fuse.git /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/apfs-fuse/build -j"$(nproc)"
+          sudo install -m 0755 /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/apfs-fuse
+
+      - name: Fetch iPhone X iOS 16.5 (20F66) IPSW from Apple CDN
+        env:
+          CUSTOM_URL: ${{ inputs.ipsw_url }}
+        run: |
+          URL="$CUSTOM_URL"
+          if [ -z "$URL" ]; then
+            URL=$(curl -fsSL "https://api.ipsw.me/v4/ipsw/iPhone10,3/20F66" | jq -r '.url')
+          fi
+          echo "Fetching IPSW from Apple CDN: $URL"
+          curl -L -f --retry 3 -o /mnt/ipsw.ipsw "$URL" || curl -L -f --retry 3 -o "$RUNNER_TEMP/ipsw.ipsw" "$URL"
+
+      - name: Build iOS 16.5 HFS+ RootFS and encrypt archive
+        env:
+          PASS: ${{ secrets.ROOTFS_PASSPHRASE }}
+          SIZE: ${{ inputs.rootfs_size || '14G' }}
+          ANY16: ${{ inputs.allow_any_16 == 'true' && '--allow-any-16' || '' }}
+        run: |
+          IPSW_FILE="/mnt/ipsw.ipsw"
+          [ -f "$IPSW_FILE" ] || IPSW_FILE="$RUNNER_TEMP/ipsw.ipsw"
+          OUT_IMG="$RUNNER_TEMP/ios16.5-d2s-root.img"
+          sudo bash tools/build_ios165_rootfs.sh --ipsw "$IPSW_FILE" --out "$OUT_IMG" --size "$SIZE" $ANY16
+          rm -f "$IPSW_FILE"
+          sudo rm -rf work_ipsw_extract
+          mkdir -p encrypted_out
+          cp "${OUT_IMG}.sha256" encrypted_out/
+          zstd -T0 -3 -c "$OUT_IMG" | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS | split -b 1800M - encrypted_out/ios16.5-d2s-root.img.zst.enc.part_
+          rm -f "$OUT_IMG"
+          ls -lh encrypted_out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios165-d2s-rootfs-encrypted
+          path: encrypted_out/
+          retention-days: 3
