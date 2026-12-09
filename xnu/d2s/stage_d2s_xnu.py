@@ -56,6 +56,63 @@ def ensure_baseline_git(git_bin: str, xnu_dir: Path) -> None:
         ])
 
 
+def apply_linux_host_compat(xnu_dir: Path) -> None:
+    """Apply Scion-Project's cross-platform Linux/macOS host Makefile & tool fixes."""
+    print("[*] Applying Scion cross-platform Linux/macOS host build fixes (Makefile, MakeInc.*, SETUP/)...")
+    # 1. Makefile: replace macOS /usr/sbin/sysctl hw.{physicalcpu,logicalcpu} with portable nproc fallback
+    mk = xnu_dir / "Makefile"
+    mk_txt = mk.read_text(encoding="utf-8")
+    mk_txt = mk_txt.replace(
+        "$(shell /usr/sbin/sysctl -n hw.physicalcpu)",
+        "$(shell nproc 2>/dev/null || /usr/sbin/sysctl -n hw.physicalcpu)",
+    ).replace(
+        "$(shell /usr/sbin/sysctl -n hw.logicalcpu)",
+        "$(shell nproc 2>/dev/null || /usr/sbin/sysctl -n hw.logicalcpu)",
+    )
+    mk.write_text(mk_txt, encoding="utf-8")
+
+    # 2. makedefs/MakeInc.top: read /proc/meminfo on Linux instead of /usr/sbin/sysctl -n hw.memsize
+    mtop = xnu_dir / "makedefs" / "MakeInc.top"
+    mtop_txt = mtop.read_text(encoding="utf-8")
+    mtop_txt = mtop_txt.replace(
+        "MEMORY_SIZE := $(shell /usr/sbin/sysctl -n hw.memsize)",
+        'MEMORY_SIZE := $(shell if [ -r /proc/meminfo ]; then awk \'/MemTotal/{printf "%d", $$2*1024}\' /proc/meminfo; else /usr/sbin/sysctl -n hw.memsize; fi)',
+    )
+    mtop.write_text(mtop_txt, encoding="utf-8")
+
+    # 3. SETUP/config/doconf: use /usr/bin/env -S csh -f so $XNUDEPS/host/bin/csh is found on Linux
+    doconf = xnu_dir / "SETUP" / "config" / "doconf"
+    dc_txt = doconf.read_text(encoding="utf-8")
+    if dc_txt.startswith("#!/bin/csh -f"):
+        doconf.write_text("#!/usr/bin/env -S csh -f" + dc_txt[len("#!/bin/csh -f"):], encoding="utf-8")
+
+    # 4. SETUP/replacecontents/replacecontents.c: strlcat fallback for glibc < 2.38
+    rc_c = xnu_dir / "SETUP" / "replacecontents" / "replacecontents.c"
+    rc_txt = rc_c.read_text(encoding="utf-8")
+    if "strlcat(char *dst" not in rc_txt:
+        shim = (
+            "\n#if defined(__linux__) && !(defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38)))\n"
+            "static size_t strlcat(char *dst, const char *src, size_t size) {\n"
+            "    size_t d = strnlen(dst, size), s = strlen(src);\n"
+            "    if (d < size) { size_t a = size - d - 1, c = s < a ? s : a; memcpy(dst + d, src, c); dst[d + c] = '\\0'; }\n"
+            "    return d + s;\n"
+            "}\n#endif\n"
+        )
+        rc_txt = rc_txt.replace("#include <sys/time.h>\n", "#include <sys/time.h>\n" + shim, 1)
+        rc_c.write_text(rc_txt, encoding="utf-8")
+
+    # 5. makedefs/MakeInc.cmd: use PATH-resolved xcrun, plutil, codesign, sed, find, etc. (for $XNUDEPS/host/bin)
+    mcmd = xnu_dir / "makedefs" / "MakeInc.cmd"
+    mc_txt = mcmd.read_text(encoding="utf-8")
+    mc_txt = mc_txt.replace("XCRUN = /usr/bin/xcrun", "XCRUN = xcrun")
+    mc_txt = mc_txt.replace("export HOST_CODESIGN\t:= /usr/bin/codesign", "export HOST_CODESIGN\t:= codesign")
+    for prefix in ("/usr/bin/", "/bin/"):
+        for tool in ("rm", "rmdir", "cp", "mv", "ln", "cat", "mkdir", "chmod", "find", "xargs",
+                     "pax", "basename", "dirname", "tr", "touch", "sleep", "awk", "sed", "plutil", "patch", "grep"):
+            mc_txt = re.sub(rf"^([A-Z]+\s*=\s*){re.escape(prefix + tool)}\b", rf"\1{tool}", mc_txt, flags=re.M)
+    mcmd.write_text(mc_txt, encoding="utf-8")
+
+
 def stage_tree(git_bin: str, repo_root: Path, xnu_dir: Path, verify_only_local: bool = False) -> None:
     patches_dir = repo_root / "xnu" / "patches"
     d2s_dir = repo_root / "xnu" / "d2s"
@@ -98,6 +155,9 @@ def stage_tree(git_bin: str, repo_root: Path, xnu_dir: Path, verify_only_local: 
     if mpidr_patch.exists():
         print(f"[*] Step 5: Applying {mpidr_patch.name} (8-core Exynos 9825 DynamIQ MPIDR normalization)...")
         run_git(git_bin, xnu_dir, ["apply", "--whitespace=nowarn", str(mpidr_patch)])
+
+    # 5b. Apply Scion cross-platform Linux/macOS host build compatibility fixes
+    apply_linux_host_compat(xnu_dir)
 
     # 6. Verify every file listed in conf/files* exists (excluding external OSS fetched by 0019/0020/0026 when verify_only_local=True)
     print("[*] Step 6: Auditing conf/files* manifests for missing source files...")
