@@ -7,7 +7,7 @@ name: xnu-linux-d2s
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, d2s-gpu-only]
     paths:
       - "xnu/**"
       - "xnu-deps/**"
