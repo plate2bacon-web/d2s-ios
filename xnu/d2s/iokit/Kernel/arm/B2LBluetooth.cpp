@@ -382,7 +382,8 @@ B2LBluetooth::patchram(void)
 /* B1L-0276: not "com.apple.uart.sk.bluetooth" -- for that exact name bluetoothd 23G90 (0x100193170) opens a Skywalk
  * os_channel (setsockopt 0x5414, getsockopt 0x5412 = channel UUID) that this control does not provide, and aborts
  * (0275, OS_REASON_LIBSYSTEM). Any other name takes the plain socket path: termios by get/setsockopt, unchecked. */
-#define BT_CTL_NAME   "com.b2l.bluetooth"
+#define BT_CTL_NAME       "com.b2l.bluetooth"
+#define BT_APPLE_CTL_NAME "com.apple.uart.bluetooth"
 /* The old name stays registered for b2l-bluetool-v3.dylib only (BlueTool stand-in: chip-ready wait and log lines,
  * userspace/b2l-bluetool.c BT_CTL_NAME), so no new dylib has to be published: log setsockopt only, no data. */
 #define BT_LOG_CTL_NAME "com.apple.uart.sk.bluetooth"
@@ -394,29 +395,33 @@ B2LBluetooth::patchram(void)
 #define BT_TIOCSETAF_64 0x80487416u                /* setsockopt from our BlueTool stand-in: one log line */
 #define BT_TX_RING    65536u
 static const uint8_t bt_addr[6] = { 0x02, 0x42, 0x32, 0x4c, 0x10, 0x02 };   /* B2LPlatformExpert's synthetic, display order */
-static kern_ctl_ref bt_ctl, bt_log_ctl;
+static kern_ctl_ref bt_ctl, bt_apple_ctl, bt_log_ctl;
+static kern_ctl_ref volatile bt_active_ctl;
 static IOLock *bt_lock;
 static uint8_t bt_tx[BT_TX_RING];
 static uint32_t bt_tx_head, bt_tx_tail;   /* bytes in = head - tail, under bt_lock */
-static volatile uint32_t bt_unit;         /* the client that last wrote: bluetoothd */
+static volatile uint32_t bt_unit;         /* the client that last wrote: BlueTool or bluetoothd */
+static volatile uint32_t bt_active_baud = 115200u;
 static volatile uint32_t bt_tx_drop, bt_rx_drop;
 static volatile uint32_t bt_session;
 static int bt_vsc_answer = 1;             /* boot-arg b2l_bt_vsc */      /* bumped per client: the worker logs each bluetoothd's first commands */
 
 static errno_t
-bt_ctl_connect(kern_ctl_ref, struct sockaddr_ctl *sac, void **)
+bt_ctl_connect(kern_ctl_ref ctl, struct sockaddr_ctl *sac, void **)
 {
 	b2l_diag_record("B2L BLUETOOTH H4: client connected (unit %u)\n", sac->sc_unit);
+	bt_active_ctl = ctl;
+	bt_unit = sac->sc_unit;
 	bt_session++;
 	return 0;
 }
 
 static errno_t
-bt_ctl_disconnect(kern_ctl_ref, u_int32_t unit, void *)
+bt_ctl_disconnect(kern_ctl_ref ctl, u_int32_t unit, void *)
 {
-	if (unit == bt_unit) {
+	if (ctl == bt_active_ctl && unit == bt_unit) {
 		bt_unit = 0;
-		b2l_diag_record("B2L BLUETOOTH H4: bluetoothd disconnected (unit %u, dropped tx %u rx %u)\n",
+		b2l_diag_record("B2L BLUETOOTH H4: client disconnected (unit %u, dropped tx %u rx %u)\n",
 		    unit, bt_tx_drop, bt_rx_drop);
 	}
 	return 0;
@@ -442,16 +447,20 @@ bt_log_ctl_send(kern_ctl_ref, u_int32_t, void *, mbuf_t m, int)
 }
 
 static errno_t
-bt_ctl_send(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
+bt_ctl_send(kern_ctl_ref ctl, u_int32_t unit, void *, mbuf_t m, int)
 {
 	errno_t e = 0;
-	/* B1L-0277, as Jesvi-iOS (redwood_exynos_bt.c, working A2DP on an S20's BCM4375): bluetoothd's Broadcom
-	 * Update_UART_Baud_Rate (0xfc18, rate LE at bytes 6..9) would move the chip off the UART's fixed 115200. */
+	/* Keep the chip pinned to the active Exynos USI UART speed (e.g. 500000 baud) whenever
+	 * bluetoothd or BlueTool sends Broadcom Update_UART_Baud_Rate (0xfc18, rate LE at bytes 6..9). */
 	uint8_t *h = (uint8_t *)mbuf_data(m);
 	if (mbuf_len(m) >= 10 && h[0] == 0x01 && h[1] == 0x18 && h[2] == 0xfc && h[3] >= 6) {
 		uint32_t want = h[6] | (h[7] << 8) | (h[8] << 16) | ((uint32_t)h[9] << 24);
-		h[6] = 0x00; h[7] = 0xc2; h[8] = 0x01; h[9] = 0x00;
-		b2l_diag_record("B2L BLUETOOTH H4: bluetoothd asks for UART speed %u: kept at 115200\n", want);
+		uint32_t keep_baud = bt_active_baud;
+		h[6] = (uint8_t)(keep_baud & 0xffu);
+		h[7] = (uint8_t)((keep_baud >> 8) & 0xffu);
+		h[8] = (uint8_t)((keep_baud >> 16) & 0xffu);
+		h[9] = (uint8_t)((keep_baud >> 24) & 0xffu);
+		b2l_diag_record("B2L BLUETOOTH H4: bluetoothd asks for UART speed %u: kept at %u\n", want, keep_baud);
 	}
 	size_t total = 0;
 	for (mbuf_t n = m; n; n = mbuf_next(n)) {
@@ -471,6 +480,7 @@ bt_ctl_send(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
 			}
 		}
 	}
+	bt_active_ctl = ctl;
 	bt_unit = unit;
 	IOLockUnlock(bt_lock);
 	mbuf_freem(m);   /* ours in every case (kern_control.h) */
@@ -505,7 +515,7 @@ bt_ctl_getopt(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t *len)
 		bzero(data, 72);
 		t[0] = 0x4;                                      /* c_iflag IGNPAR */
 		t[2] = 0x300 | 0x800 | 0x8000 | 0x10000 | 0x20000; /* c_cflag CS8 CREAD CLOCAL CCTS_OFLOW CRTS_IFLOW */
-		t[7] = t[8] = 115200;                            /* c_ispeed, c_ospeed */
+		t[7] = t[8] = bt_active_baud;                    /* c_ispeed, c_ospeed */
 		*len = 72;
 		return 0;
 	}
@@ -577,7 +587,13 @@ B2LBluetooth::h4Serve(void)
 	reg.ctl_setopt = bt_ctl_setopt;
 	reg.ctl_getopt = bt_ctl_getopt;
 	errno_t e = bt_lock ? ctl_register(&reg, &bt_ctl) : ENOMEM;
+	bt_active_ctl = bt_ctl;
 	if (!e) {
+		strlcpy(reg.ctl_name, BT_APPLE_CTL_NAME, sizeof(reg.ctl_name));
+		errno_t ae = ctl_register(&reg, &bt_apple_ctl);
+		if (ae) {
+			b2l_diag_record("B2L BLUETOOTH: Apple UART control %s not registered (%d)\n", BT_APPLE_CTL_NAME, ae);
+		}
 		strlcpy(reg.ctl_name, BT_LOG_CTL_NAME, sizeof(reg.ctl_name));
 		reg.ctl_connect = bt_log_ctl_connect;
 		reg.ctl_disconnect = bt_log_ctl_disconnect;
@@ -592,7 +608,13 @@ B2LBluetooth::h4Serve(void)
 	IOService *entry = new IOService;
 	bool published = false;
 	if (!e && platform && entry && entry->init()) {
-		static const uint8_t speed[4] = { 0x00, 0xc2, 0x01, 0x00 };   /* 115200 LE: bluetoothd reads 4 bytes (ios-pipa 0142) */
+		uint32_t spd = bt_active_baud;
+		const uint8_t speed[4] = {
+			(uint8_t)(spd & 0xffu),
+			(uint8_t)((spd >> 8) & 0xffu),
+			(uint8_t)((spd >> 16) & 0xffu),
+			(uint8_t)((spd >> 24) & 0xffu),
+		};
 		entry->setName("bluetooth");
 		OSData *d = OSData::withBytes(bt_addr, 6);
 		entry->setProperty("local-mac-address", d);
@@ -687,7 +709,8 @@ B2LBluetooth::h4Serve(void)
 		 * so it is always seen whole above. ACL/SCO data goes on as it comes. */
 		unsigned keep = (rx.used != 0 && rx.cap[0] == 4) ? got - start : 0;
 		uint32_t unit = bt_unit;
-		if (got > keep && unit && ctl_enqueuedata(bt_ctl, unit, buf, got - keep, 0)) {
+		kern_ctl_ref actl = bt_active_ctl ? bt_active_ctl : bt_ctl;
+		if (got > keep && unit && ctl_enqueuedata(actl, unit, buf, got - keep, 0)) {
 			bt_rx_drop += got - keep;
 		}
 		if (keep) {
@@ -814,8 +837,10 @@ B2LBluetooth::hciTest(uint32_t rate)
 							IOSleep(20);
 							int chk = cmd(0x1009, nullptr, 0, 1000, ev, &n);
 							if (chk == 0) {
+								bt_active_baud = targetBaud;
 								b2l_diag_record("B2L BLUETOOTH: UART upgraded to %u baud (div=%u, verified OK)\n", targetBaud, ndiv);
 							} else {
+								bt_active_baud = 115200u;
 								b2l_diag_record("B2L BLUETOOTH: %u baud verify failed (%d), reverting to 115200\n", targetBaud, chk);
 								wrl("ubrdiv_lo", uart, U_BRDIV, div / 16 - 1);
 								wrl("ufrac_lo", uart, U_FRACVAL, div % 16);
