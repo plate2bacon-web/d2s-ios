@@ -188,6 +188,40 @@ def apply_linux_host_compat(xnu_dir: Path) -> None:
             )
             hfs_compat.write_text(hc_txt, encoding="utf-8")
 
+    # 10. makedefs/MakeInc.def & libkern/c++/OSKext.cpp: stock Linux Clang has no Darwin arm64 compiler-rt
+    #     (libclang_rt.cc_kext.a / ubsan_minimal), so disable UBSAN_MINIMAL_RUNTIME and provide weak stubs
+    #     for unused kext PGO buffer helpers and __cxa_atexit.
+    mdef = xnu_dir / "makedefs" / "MakeInc.def"
+    md_txt = mdef.read_text(encoding="utf-8")
+    md_txt = md_txt.replace("UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG", "UBSAN_MINIMAL_RUNTIME :=")
+    mdef.write_text(md_txt, encoding="utf-8")
+
+    oskext = xnu_dir / "libkern" / "c++" / "OSKext.cpp"
+    ok_txt = oskext.read_text(encoding="utf-8")
+    pgo_decl = (
+        "int __llvm_profile_write_buffer_internal(char *Buffer,\n"
+        "    const char *DataBegin,\n"
+        "    const char *DataEnd,\n"
+        "    const char *CountersBegin,\n"
+        "    const char *CountersEnd,\n"
+        "    const char *NamesBegin,\n"
+        "    const char *NamesEnd);\n"
+        "}"
+    )
+    if pgo_decl in ok_txt and "__cxa_atexit" not in ok_txt:
+        pgo_stubs = (
+            pgo_decl
+            + "\n#if defined(XNU_NO_TYPE_BUILTINS) && XNU_NO_TYPE_BUILTINS\n"
+            + 'extern "C" __attribute__((weak)) uint64_t __llvm_profile_get_size_for_buffer_internal('
+            + "const char *, const char *, const char *, const char *, const char *, const char *) { return 0; }\n"
+            + 'extern "C" __attribute__((weak)) int __llvm_profile_write_buffer_internal('
+            + "char *, const char *, const char *, const char *, const char *, const char *, const char *) { return -1; }\n"
+            + 'extern "C" __attribute__((weak)) int __cxa_atexit(void (*)(void *), void *, void *) { return 0; }\n'
+            + "#endif\n"
+        )
+        ok_txt = ok_txt.replace(pgo_decl, pgo_stubs, 1)
+        oskext.write_text(ok_txt, encoding="utf-8")
+
 
 def stage_tree(git_bin: str, repo_root: Path, xnu_dir: Path, verify_only_local: bool = False) -> None:
     patches_dir = repo_root / "xnu" / "patches"
