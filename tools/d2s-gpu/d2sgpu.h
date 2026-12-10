@@ -1,4 +1,4 @@
-/*
+﻿/*
  * User-space side of the d2s Mali-G76 interface (kernel: xnu patch 0132,
  * iokit/Kernel/arm/D2SGPU.cpp). Small wrappers over IOKit calls; the iOS
  * SDK has IOKit.framework but not IOKitLib.h, so the few functions used
@@ -138,6 +138,13 @@ static inline void
 d2sgpu_log(io_connect_t c, const char *text, size_t len)
 {
 	IOConnectCallMethod(c, D2SGPU_LOG, NULL, 0, text, len, NULL, NULL, NULL, NULL);
+}
+
+static inline kern_return_t
+d2sgpu_import_surface(io_connect_t c, uint32_t surface_id, uint32_t flags, struct d2sgpu_buf *b)
+{
+(void)c; (void)surface_id; (void)flags; (void)b;
+return KERN_NOT_SUPPORTED;
 }
 
 #endif

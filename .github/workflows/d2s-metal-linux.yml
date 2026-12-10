@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/d2s-metal-linux.yml'
       - 'tools/d2s-metal/**'
+      - 'tools/d2s-gpu/d2sgpu.h'
 
 jobs:
   metal:
@@ -50,4 +51,5 @@ jobs:
         with:
           name: d2s-metal
           path: tools/d2s-metal/out/
+
 
