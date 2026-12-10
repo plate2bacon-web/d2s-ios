@@ -18,7 +18,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_CMDLINE = (
-    "debug=0xc serial=3 cpus=3 keepsyms=1 -noprogress rd=ufsroot0 "
+    "debug=0xc serial=3 cpus=3 d2s_bt=0 keepsyms=1 -noprogress rd=ufsroot0 "
     "ufsroot=iosroot unentitled_ios_sim_launch=1 ignition_level=1 "
     "wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 "
     "wdt=-1 a5fb_noconsole=1 sweetfb_hz=60 a5keys=1 s8touch=1 "
@@ -66,7 +66,7 @@ def main():
     parser.add_argument("--cmdline", default=DEFAULT_CMDLINE,
                         help="Kernel command-line arguments")
     parser.add_argument("--single-core-safe", action="store_true",
-                        help="Force cpus=1 safe first-boot command line (required if booting pre-0137 fallback kernel)")
+                        help="Force cpus=3 d2s_bt=0 safe first-boot command line (required if booting pre-0137 fallback kernel)")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "boot_d2s_xnu.img",
                         help="Output boot image path")
     parser.add_argument("--adt", type=Path,
@@ -79,11 +79,11 @@ def main():
 
     cmdline = args.cmdline
     # Note: prebuilt kernel.development.d2s_touch_v2 predates patch 0126/0137 8-core MPIDR normalization;
-    # automatically switch to cpus=1 if building with kernel.development.d2s_touch_v2 unless overridden.
+    # automatically switch to cpus=3 d2s_bt=0 if building with kernel.development.d2s_touch_v2 unless overridden.
     if args.single_core_safe or args.kernel.name in ("kernel.development.d2s_touch_v2", "kernel.development.d2s"):
-        if "cpus=8" in cmdline:
-            print(f"[*] Kernel '{args.kernel.name}' is pre-0137; selecting safe cpus=1 for first boot (rebuilt CI kernel enables cpus=8)")
-            cmdline = cmdline.replace("cpus=8", "cpus=1")
+        if "cpus=3 d2s_bt=0" in cmdline:
+            print(f"[*] Kernel '{args.kernel.name}' is pre-0137; selecting safe cpus=3 d2s_bt=0 for first boot (rebuilt CI kernel enables cpus=3 d2s_bt=0)")
+            cmdline = cmdline.replace("cpus=3 d2s_bt=0", "cpus=3 d2s_bt=0")
 
     # 1. Compile shim using cross-platform Python builder
     shim_dir = REPO_ROOT / "shim" / "d2s"
