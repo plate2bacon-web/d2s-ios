@@ -2,6 +2,11 @@
 
 on:
   workflow_dispatch:
+  push:
+    branches: [d2s-gpu-only]
+    paths:
+      - '.github/workflows/d2s-metal-linux.yml'
+      - 'tools/d2s-metal/**'
 
 jobs:
   metal:
@@ -45,3 +50,4 @@ jobs:
         with:
           name: d2s-metal
           path: tools/d2s-metal/out/
+
