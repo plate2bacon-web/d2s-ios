@@ -111,18 +111,17 @@ stage1() {
 	done
 	[ -z "$missing" ] || die "not installed:$missing"
 	[ -x "$CCTOOLS/ld" ] || die "no cctools in $CCTOOLS: install theos with its Linux toolchain (or set THEOS)"
-	[ -d "$DARWIN_SDK/usr/include" ] || die "no $DARWIN_SDK (the SDKs of github.com/theos/sdks go to \$THEOS/sdks)"
-	# the SDK the kernel's is made of: theos' 16.5 for xnu-8796, else an iPhoneOS SDK of the profile's release or later
-	local base_sdk=$DARWIN_SDK
-	if [ "$BASE" != xnu-8796 ]; then
-		if [ "$XNU_HOST_OS" = Darwin ]; then
-			base_sdk=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2>/dev/null) || die "Xcode has no iPhoneOS SDK"
-		else
-			base_sdk=$(ls -d "$THEOS/sdks/iPhoneOS$XNU_SDK_VERSION"*.sdk 2>/dev/null | tail -1)
-		fi
-		[ -d "$base_sdk/usr/include" ] ||
-			die "$BASE needs an iPhoneOS $XNU_SDK_VERSION (or later) SDK: Xcode's on macOS, \$THEOS/sdks/iPhoneOS$XNU_SDK_VERSION*.sdk on Linux"
+
+	# Unpack full MacOSX13.3.sdk for PLATFORM=MacOSX (-DXNU_TARGET_OS_OSX) + pre-generated DriverKit headers
+	if [ ! -d MacOSX13.3.sdk/usr/include ] || [ ! -d MacOSX13.3.sdk/System/Library/Frameworks/Kernel.framework/Headers/DriverKit ]; then
+		log "downloading and unpacking full MacOSX13.3.sdk for PLATFORM=MacOSX XNU 8796 build"
+		rm -rf MacOSX13.3.sdk
+		curl -L --fail --retry 3 -s -o macos-sdk.tar.xz "$MACOS_SDK_URL" || die "download failed: $MACOS_SDK_URL"
+		tar -xJf macos-sdk.tar.xz || die "cannot unpack the macOS SDK"
+		rm -f macos-sdk.tar.xz
 	fi
+	local base_sdk="$XNUDEPS/MacOSX13.3.sdk"
+	[ -d "$base_sdk/usr/include" ] || die "no $base_sdk/usr/include"
 
 	# --- sources -------------------------------------------------------------------------------
 	fetch AvailabilityVersions https://github.com/apple-oss-distributions/AvailabilityVersions.git \
@@ -145,16 +144,7 @@ stage1() {
 	fetch tcsh https://github.com/tcsh-org/tcsh.git b7db07931546178c4cb2542b5fc850c483628ed5
 	fetch unifdef https://github.com/fanf2/unifdef.git 08d12cd3059fe072929ea001ad9833f5487fd355
 
-	# Apple's iig (the DriverKit interface generator) is closed. host/bin/iig hands out the headers it
-	# would generate, which the macOS SDK of the same XNU release ships ready-made.
-	if [ ! -d MacOSX13.3.sdk/System/Library/Frameworks/Kernel.framework/Headers/DriverKit ]; then
-		log "downloading the macOS 13.3 SDK for its DriverKit headers"
-		curl -L --fail --retry 3 -s -o macos-sdk.tar.xz "$MACOS_SDK_URL" || die "download failed: $MACOS_SDK_URL"
-		local wild=--wildcards; [ "$XNU_HOST_OS" = Darwin ] && wild=        # bsdtar: patterns as they are
-		tar -xJf macos-sdk.tar.xz $wild '*MacOSX13.3.sdk/System/Library/Frameworks/Kernel.framework*' ||
-			die "cannot unpack the macOS SDK"
-		rm -f macos-sdk.tar.xz
-	fi
+	# MacOSX13.3.sdk is already unpacked in full above (including Kernel.framework/Headers/DriverKit).
 
 	# a later base on Linux: the same, from the macOS SDK of its XNU family (on macOS, Xcode's own iig makes them)
 	if [ "$BASE" != xnu-8796 ] && [ "$XNU_HOST_OS" != Darwin ] &&
@@ -225,11 +215,11 @@ stage1() {
 
 	# --- the SDK -------------------------------------------------------------------------------
 	# The makefiles ask xcrun (ours: host/bin/xcrun) for an SDK and a platform directory.
-	mkdir -p sdk/Platforms/iPhoneOS.platform
+	mkdir -p sdk/Platforms/MacOSX.platform sdk/Platforms/iPhoneOS.platform
 	if [ ! -d "$XNU_SDK_PATH/usr/include" ]; then
-		log "making the SDK: links to $base_sdk"
+		log "making the SDK: copy of $base_sdk"
 		rm -rf "$XNU_SDK_PATH"
-		linktree "$(cd "$base_sdk" && pwd -P)" "$XNU_SDK_PATH"
+		cp -a "$(cd "$base_sdk" && pwd -P)" "$XNU_SDK_PATH"
 	fi
 	local sdk_local=$XNU_SDK_PATH/usr/local
 	mkdir -p $sdk_local/include/kernel/os $sdk_local/include/os $sdk_local/lib/kernel $sdk_local/libexec $sdk_local/bin
@@ -290,7 +280,7 @@ stage2() {
 		log "building libfirehose_kernel.a"
 		mkdir -p build/firehose
 		xnu-clang -arch $arch -c -Os -mkernel -nostdinc -fno-builtin -mcpu=cortex-a53 -march=armv8-a+crypto \
-			-DKERNEL=1 -DKERNEL_PRIVATE=1 $xkp -DPRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 \
+			-DXNU_TARGET_OS_OSX -DKERNEL=1 -DKERNEL_PRIVATE=1 $xkp -DPRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 \
 			-DDISPATCH_USE_DTRACE=0 -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 \
 			-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 -DOS_FIREHOSE_SPI=1 -D$board \
 			-I$dispatch -I$dispatch/src -I$dispatch/src/firehose \

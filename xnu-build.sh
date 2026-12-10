@@ -18,6 +18,8 @@ fi
 export XNU_CLANG_TAVI_FLAG=$(/usr/bin/clang -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang -fsyntax-only -x c /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
 
 exec make \
+    PLATFORM=MacOSX \
+    SDKVERSION="${XNU_SDK_VERSION:-13.3}" \
     SDKROOT="$XNU_SDK_PATH" \
     FAKEROOT_DIR="$XNU_SDK_PATH" \
     MIG="$XNUDEPS/host/bin/mig" \
@@ -27,6 +29,7 @@ exec make \
     MACHINE_CONFIGS="${MACHINE:-A5XELTE}" \
     KERNEL_CONFIGS="${KERNEL_CONFIG:-DEVELOPMENT}" \
     ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64 \
+    OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53 -march=armv8-a+crypto" \
     BUILD_WERROR=0 BUILD_LTO=0 DO_CTFMERGE=0 BUILD_DSYM=0 UBSAN_MINIMAL_RUNTIME="" \
     HOST_CC="$HOSTCC" HOST_FLEX=flex HOST_BISON=bison HOST_GM4=m4 \
     CC=xnu-clang CXX=xnu-clang++ LOGCOLORS=n "$@"

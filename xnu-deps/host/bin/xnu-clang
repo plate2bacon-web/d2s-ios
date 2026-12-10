@@ -20,5 +20,5 @@ for a in "$@"; do
 done
 # newer clang releases make some old warnings errors by default (incompatible pointer types: a Class passed as
 # id, which Apple's clang allows); -w does not silence those, so they are turned back into warnings here.
-exec /usr/bin/$drv -include "$HB/../../hostinc/xnu_clang_compat.h" -target arm64-apple-ios${XNU_SDK_VERSION:-16.5} --ld-path="$HB/ld64" \
+exec /usr/bin/$drv -include "$HB/../../hostinc/xnu_clang_compat.h" -target arm64-apple-macos${XNU_SDK_VERSION:-13.3} --ld-path="$HB/ld64" \
   -w -Wno-error=incompatible-pointer-types "${args[@]}" "${extra[@]}"
