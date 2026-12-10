@@ -10,7 +10,20 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <sys/stat.h>
-#include <xpc/xpc.h>
+
+/* libxpc symbols are exported by libSystem.tbd in iPhoneOS16.5.sdk, while public SDK omits <xpc/xpc.h> */
+typedef void *xpc_object_t;
+typedef xpc_object_t xpc_connection_t;
+typedef const struct _xpc_type_s *xpc_type_t;
+typedef void (^xpc_handler_t)(xpc_object_t);
+extern const struct _xpc_type_s _xpc_type_connection, _xpc_type_dictionary;
+#define XPC_TYPE_CONNECTION (&_xpc_type_connection)
+#define XPC_TYPE_DICTIONARY (&_xpc_type_dictionary)
+void xpc_connection_set_event_handler(xpc_connection_t, xpc_handler_t);
+void xpc_connection_resume(xpc_connection_t);
+xpc_type_t xpc_get_type(xpc_object_t);
+xpc_object_t xpc_dictionary_create_reply(xpc_object_t);
+void xpc_connection_send_message(xpc_connection_t, xpc_object_t);
 
 struct blk { void *isa; int flags, reserved; void (*invoke)(void *, ...); };
 

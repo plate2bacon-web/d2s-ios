@@ -18,12 +18,6 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "false"
-  push:
-    branches: [main, d2s-ios165, d2s-bringup]
-    paths:
-      - "xnu/**"
-      - "userspace/**"
-      - ".github/workflows/xnu.yml"
 
 concurrency:
   group: xnu-${{ github.ref }}

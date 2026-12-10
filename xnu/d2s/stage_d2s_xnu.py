@@ -54,6 +54,11 @@ def ensure_baseline_git(git_bin: str, xnu_dir: Path) -> None:
             "-e", "bsd/pthread/sweet_libpthread",
             "-e", "libkern/crypto/sweet_bearssl",
         ])
+        # Remove patch-created wrapper files inside bsd/sweet_hfs so 0026-sweet-builtin-hfs.patch applies cleanly on repeat runs
+        for stale in ("bsd/sweet_hfs/sweet_hfs_compat.h", "bsd/sweet_hfs/sweet_hfs_iokit.c"):
+            sp = xnu_dir / stale
+            if sp.exists():
+                sp.unlink()
 
 
 def apply_linux_host_compat(xnu_dir: Path) -> None:
@@ -111,6 +116,77 @@ def apply_linux_host_compat(xnu_dir: Path) -> None:
                      "pax", "basename", "dirname", "tr", "touch", "sleep", "awk", "sed", "plutil", "patch", "grep"):
             mc_txt = re.sub(rf"^([A-Z]+\s*=\s*){re.escape(prefix + tool)}\b", rf"\1{tool}", mc_txt, flags=re.M)
     mcmd.write_text(mc_txt, encoding="utf-8")
+
+    # 6. osfmk/arm64/corecrypto/arm64_isa_compatibility.h: stock (non-Apple) Clang has no __apple_build_version__
+    #    macro, which caused __USES_V_CRYPTO_INTRINSICS=0 (legacy `sha256su0 q0, q1` syntax rejected by LLVM 18).
+    isa_h = xnu_dir / "osfmk" / "arm64" / "corecrypto" / "arm64_isa_compatibility.h"
+    isa_txt = isa_h.read_text(encoding="utf-8")
+    isa_txt = isa_txt.replace(
+        "#if defined(__clang__) && ((defined(__apple_build_version__) && __apple_build_version__ > 5010000))",
+        "#if defined(__clang__) && (!defined(__apple_build_version__) || __apple_build_version__ > 5010000)",
+    )
+    isa_h.write_text(isa_txt, encoding="utf-8")
+
+    # 7. libkern/libkern/c++/OSData.h & osfmk/kern/kalloc.h: stock Clang lacks Apple's __builtin_xnu_type_summary
+    #    and rejects `*(void *)` inside __typeof__(*(ptr)) in C++ (IOLib.h, IOUserServer.cpp, IOServicePM.cpp, etc.).
+    osdata_h = xnu_dir / "libkern" / "libkern" / "c++" / "OSData.h"
+    od_txt = osdata_h.read_text(encoding="utf-8")
+    od_txt = od_txt.replace(
+        "static_assert(KALLOC_TYPE_IS_DATA_ONLY(T) || (acquisition == kValueNoCopy),",
+        "static_assert(XNU_NO_TYPE_BUILTINS || KALLOC_TYPE_IS_DATA_ONLY(T) || (acquisition == kValueNoCopy),",
+    )
+    osdata_h.write_text(od_txt, encoding="utf-8")
+
+    kalloc_h = xnu_dir / "osfmk" / "kern" / "kalloc.h"
+    ka_txt = kalloc_h.read_text(encoding="utf-8")
+    old_compat_ptr = (
+        "#define KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type)                   \\\n"
+        "\t_Pragma(\"clang diagnostic push\")                               \\\n"
+        "\t_Pragma(\"clang diagnostic ignored \\\"-Wvoid-ptr-dereference\\\"\") \\\n"
+        "\t(__builtin_xnu_types_compatible(__typeof__(*(ptr)), type) ||   \\\n"
+        "\t    __builtin_xnu_types_compatible(__typeof__(*(ptr)), void))  \\\n"
+        "\t_Pragma(\"clang diagnostic pop\")"
+    )
+    if old_compat_ptr in ka_txt:
+        ka_txt = ka_txt.replace(
+            old_compat_ptr,
+            "#if defined(XNU_NO_TYPE_BUILTINS) && XNU_NO_TYPE_BUILTINS\n"
+            "#define KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type) 1\n"
+            "#else\n" + old_compat_ptr + "\n#endif",
+        )
+        kalloc_h.write_text(ka_txt, encoding="utf-8")
+
+    # 8. osfmk/vm/vm_compressor.c: under XNU_TARGET_OS_IOS without CONFIG_JETSAM (A5XELTE), memorystatus_swap_all_apps
+    #    is not compiled in; guard the two swapout branches with `XNU_TARGET_OS_OSX || !CONFIG_JETSAM`.
+    vmc = xnu_dir / "osfmk" / "vm" / "vm_compressor.c"
+    vmc_txt = vmc.read_text(encoding="utf-8")
+    vmc_txt = vmc_txt.replace(
+        "#if XNU_TARGET_OS_OSX\n\tspecial_swappedin_list_head = &c_early_swappedin_list_head;",
+        "#if XNU_TARGET_OS_OSX || !CONFIG_JETSAM\n\tspecial_swappedin_list_head = &c_early_swappedin_list_head;",
+    ).replace(
+        "#if XNU_TARGET_OS_OSX\n\t\t\tdonate_queue_head = (c_segment_t*) &(pgo_iothread_internal_state[i].current_early_swapout_chead);",
+        "#if XNU_TARGET_OS_OSX || !CONFIG_JETSAM\n\t\t\tdonate_queue_head = (c_segment_t*) &(pgo_iothread_internal_state[i].current_early_swapout_chead);",
+    )
+    vmc.write_text(vmc_txt, encoding="utf-8")
+
+    # 9. bsd/sweet_hfs/sweet_hfs_compat.h: keep HFS kext-config.h in macOS KPI mode (CONFIG_PROTECT=0, CONFIG_HFS_STD=1)
+    #    even when compiling with `-target arm64-apple-ios16.5` on Linux.
+    hfs_compat = xnu_dir / "bsd" / "sweet_hfs" / "sweet_hfs_compat.h"
+    if hfs_compat.exists():
+        hc_txt = hfs_compat.read_text(encoding="utf-8")
+        if "TARGET_OS_IPHONE" not in hc_txt:
+            hc_txt = hc_txt.replace(
+                '#include "core/kext-config.h"',
+                '#include <TargetConditionals.h>\n'
+                '#undef TARGET_OS_IPHONE\n'
+                '#undef TARGET_OS_EMBEDDED\n'
+                '#undef TARGET_OS_OSX\n'
+                '#define TARGET_OS_IPHONE 0\n'
+                '#define TARGET_OS_EMBEDDED 0\n'
+                '#define TARGET_OS_OSX 1\n'
+                '#include "core/kext-config.h"',
+            )
+            hfs_compat.write_text(hc_txt, encoding="utf-8")
 
 
 def stage_tree(git_bin: str, repo_root: Path, xnu_dir: Path, verify_only_local: bool = False) -> None:

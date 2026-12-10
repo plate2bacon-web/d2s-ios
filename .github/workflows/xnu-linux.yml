@@ -52,30 +52,39 @@ jobs:
         run: |
           IOS_SDK="$THEOS/sdks/iPhoneOS16.5.sdk"
           CC="clang -target arm64-apple-ios16.5 -isysroot $IOS_SDK -fuse-ld=lld -O2 -Wno-unused-function"
-          mkdir -p build_us/usr/lib build_us/usr/local/bin
+          mkdir -p build_us/usr/lib build_us/usr/local/lib/d2s-metal build_us/usr/local/bin
 
           $CC -dynamiclib -fobjc-arc-exceptions -framework Foundation -framework UIKit -framework CoreGraphics \
-            userspace/d2s_springboard.m -o build_us/usr/lib/libd2s-springboard.dylib \
-            -install_name /usr/lib/libd2s-springboard.dylib
-          $CC -dynamiclib -framework Foundation -framework IOKit \
-            userspace/d2s_commcenter.m -o build_us/usr/lib/libd2s-commcenter.dylib \
-            -install_name /usr/lib/libd2s-commcenter.dylib
+            userspace/d2s_springboard.m -o build_us/usr/local/lib/d2s-metal/libd2s-springboard.dylib \
+            -install_name /usr/local/lib/d2s-metal/libd2s-springboard.dylib
+          cp build_us/usr/local/lib/d2s-metal/libd2s-springboard.dylib build_us/usr/lib/libd2s-springboard.dylib
+
+          $CC -fobjc-arc -framework Foundation \
+            userspace/d2s_commcenter.m -o build_us/usr/local/bin/d2s-commcenter
+
           $CC userspace/d2s_sysctl.c -o build_us/usr/local/bin/d2s-sysctl
           $CC userspace/d2s_util.c -o build_us/usr/local/bin/d2s-util
           $CC userspace/d2s_growhfs.c -o build_us/usr/local/bin/d2s-growhfs
           $CC -framework IOKit -framework CoreFoundation userspace/d2s_bluetool.c -o build_us/usr/local/bin/d2s-bluetool || true
 
-          for f in build_us/usr/lib/*.dylib build_us/usr/local/bin/*; do
+          for f in build_us/usr/lib/*.dylib build_us/usr/local/lib/d2s-metal/*.dylib build_us/usr/local/bin/*; do
             [ -f "$f" ] && command -v ldid >/dev/null 2>&1 && ldid -S "$f" || true
           done
 
+          EXTRA_BT=""
+          if [ -f build_us/usr/local/bin/d2s-bluetool ]; then
+            EXTRA_BT="/usr/local/bin/d2s-bluetool=build_us/usr/local/bin/d2s-bluetool,mode=0755"
+          fi
+
           python3 tools/mkfiles.py d2s-userspace-files.bin \
+            /usr/local/lib/d2s-metal/libd2s-springboard.dylib=build_us/usr/local/lib/d2s-metal/libd2s-springboard.dylib,mode=0755 \
             /usr/lib/libd2s-springboard.dylib=build_us/usr/lib/libd2s-springboard.dylib,mode=0755 \
-            /usr/lib/libd2s-commcenter.dylib=build_us/usr/lib/libd2s-commcenter.dylib,mode=0755 \
+            /usr/local/bin/d2s-commcenter=build_us/usr/local/bin/d2s-commcenter,mode=0755 \
             /usr/local/bin/d2s-sysctl=build_us/usr/local/bin/d2s-sysctl,mode=0755 \
             /usr/local/bin/d2s-util=build_us/usr/local/bin/d2s-util,mode=0755 \
-            /usr/local/bin/d2s-growhfs=build_us/usr/local/bin/d2s-growhfs,mode=0755
-          ls -lh d2s-userspace-files.bin build_us/usr/lib build_us/usr/local/bin
+            /usr/local/bin/d2s-growhfs=build_us/usr/local/bin/d2s-growhfs,mode=0755 \
+            $EXTRA_BT
+          ls -lh d2s-userspace-files.bin build_us/usr/lib build_us/usr/local/lib/d2s-metal build_us/usr/local/bin
 
       - uses: actions/upload-artifact@v4
         with:
@@ -150,6 +159,8 @@ jobs:
         run: |
           ./xnu-build.sh -j"$(nproc)" -k > build.log 2>&1 || echo "make exited $? (export-list step expected)"
           grep -E '(error|Error)[: ]' build.log | grep -v 'exported name not in import list' | tail -60 || true
+          echo "=== Unexpected make target failures (ignoring kext symbolset checks) ==="
+          grep -E '^make(\[[0-9]+\])?: \*\*\* ' build.log | grep -vE '\.symbolset\]|check_all_exports|config_all|_recurse_into_config|\[(Makefile:[0-9]+: )?all\] Error' || true
           ls -la xnu-src/xnu-8796.141.3/BUILD/obj/DEVELOPMENT_ARM64_A5XELTE/ || true
           mkdir -p out_kernel
           for f in xnu-src/xnu-8796.141.3/BUILD/obj/DEVELOPMENT_ARM64_A5XELTE/kernel.development.* \
