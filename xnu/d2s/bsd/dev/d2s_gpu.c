@@ -33,7 +33,6 @@
 #include <arm/caches_internal.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
-extern boolean_t pmap_valid_address(pmap_paddr_t addr);
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/board_config.h>
 #include <libkern/libkern.h>
@@ -186,7 +185,7 @@ d2s_gpu_flush_phys(uint64_t phys, uint64_t len)
 		if (n > len) {
 			n = len;
 		}
-		if (pmap_valid_address(phys)) {
+		if (pmap_valid_page((ppnum_t)(phys >> PAGE_SHIFT))) {
 			flush_dcache64((addr64_t)phystokv(phys), (unsigned)n, FALSE);
 		}
 		phys += n;

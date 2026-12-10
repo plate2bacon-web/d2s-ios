@@ -145,6 +145,8 @@ jobs:
             bash "$GITHUB_WORKSPACE/xnu/patches/0026-stage-hfs.sh"
           )
           python3 xnu/d2s/stage_d2s_xnu.py xnu-src/xnu-8796.141.3
+          cp xnu/d2s/bsd/dev/d2s_gpu.c xnu-src/xnu-8796.141.3/bsd/dev/d2s_gpu.c
+          grep -n pmap_valid xnu-src/xnu-8796.141.3/bsd/dev/d2s_gpu.c
           chmod +x xnu-src/xnu-8796.141.3/SETUP/config/doconf xnu-src/xnu-8796.141.3/bsd/sys/make_symbol_aliasing.sh
 
       - name: Export kernel headers & build libfirehose_kernel.a (xnu-deps stage2)
