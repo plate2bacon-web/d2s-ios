@@ -283,7 +283,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index f41b75bf2..5bccfc3e7 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -445,6 +445,179 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+@@ -445,6 +445,213 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
  	return error;
  }
  
@@ -336,7 +336,7 @@ index f41b75bf2..5bccfc3e7 100644
 +		for (int w = 0; w < 50 && !hakios_mali_ready(); w++) {
 +			delay_for_interval(100, NSEC_PER_MSEC);
 +		}
-+		if (++bb_starts == 3) {
++		if (++bb_starts == 5) {
 +			b2l_metal_ui_fallback();
 +		}
 +	}
@@ -362,6 +362,21 @@ index f41b75bf2..5bccfc3e7 100644
 +	}
 +	const char *var = matched ? (rule + n + 1) : NULL;
 +#if defined(D2S)
++	if (var == NULL && (strcmp(name, "backboardd") == 0 ||
++	    strcmp(name, "containermanagerd") == 0 ||
++	    strcmp(name, "containermanagerd_system") == 0)) {
++		static int bb_checked = 0, bb_on = 1;
++		if (!bb_checked) {
++			uint32_t bbv = 1;
++			if (PE_parse_boot_argn("d2s_bb", &bbv, sizeof(bbv))) {
++				bb_on = (bbv != 0);
++			}
++			bb_checked = 1;
++		}
++		if (bb_on) {
++			var = "DYLD_INSERT_LIBRARIES=/usr/local/lib/d2s-metal/libd2s-backboard.dylib";
++		}
++	}
 +	if (var == NULL && strcmp(name, "SpringBoard") == 0) {
 +		static int wall_checked = 0, wall_on = 1;
 +		if (!wall_checked) {
@@ -388,6 +403,19 @@ index f41b75bf2..5bccfc3e7 100644
 +			var = "DYLD_INSERT_LIBRARIES=/usr/local/lib/d2s-ssh/libd2s-sshd.dylib";
 +		}
 +	}
++	if (var == NULL && strcmp(name, "BlueTool") == 0) {
++		static int btool_checked = 0, btool_on = 1;
++		if (!btool_checked) {
++			uint32_t btv = 1;
++			if (PE_parse_boot_argn("d2s_bt", &btv, sizeof(btv))) {
++				btool_on = (btv != 0);
++			}
++			btool_checked = 1;
++		}
++		if (btool_on) {
++			var = "DYLD_INSERT_LIBRARIES=/usr/local/lib/d2s-metal/libhakios.bluetool.dylib";
++		}
++	}
 +	if (strcmp(name, "bluetoothd") == 0) {
 +		static int bt_checked = 0, bt_on = 1;
 +		if (!bt_checked) {
@@ -399,8 +427,8 @@ index f41b75bf2..5bccfc3e7 100644
 +		}
 +		if (bt_on) {
 +			static const char *bt_vars[] = {
-+				"BT_HCI_TRANSPORT=H4:POSIX:com.b2l.bluetooth,115200",
-+				"BT_BAUDRATE=115200",
++				"BT_HCI_TRANSPORT=H4:POSIX:com.b2l.bluetooth,500000",
++				"BT_BAUDRATE=500000",
 +			};
 +			for (size_t bi = 0; bi < 2; bi++) {
 +				int berr = exec_add_user_string(imgp, CAST_USER_ADDR_T(bt_vars[bi]), UIO_SYSSPACE, TRUE);
@@ -413,6 +441,9 @@ index f41b75bf2..5bccfc3e7 100644
 +				imgp->ip_argspace -= ptr_size;
 +				imgp->ip_envc++;
 +				printf("D2S ENV: bluetoothd += %s\n", bt_vars[bi]);
++			}
++			if (var == NULL) {
++				var = "DYLD_INSERT_LIBRARIES=/usr/local/lib/d2s-metal/libhakios.bluetoothd.dylib";
 +			}
 +		}
 +	}

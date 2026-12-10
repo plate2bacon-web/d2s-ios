@@ -10,7 +10,7 @@ import adt
 import mkadt
 
 DRAM_BASE = 0x900000000
-DRAM_SIZE = 0x20000000  # 512 MiB initial bring-up bank (clean high DRAM above 0x880000000 sec_rdx_bootdev)
+DRAM_SIZE = 0xc0000000  # 512 MiB initial bring-up bank (clean high DRAM above 0x880000000 sec_rdx_bootdev)
 FB_PHYS, FB_W, FB_H = 0xca000000, 1440, 3040
 TIMEBASE = 26000000
 
@@ -74,17 +74,21 @@ def cpu_node(logical):
 def build(canvas=(FB_W, FB_H)):
     root = mkadt.build(seed=os.urandom(64), qemu=True)
 
-    set_prop(root, 'compatible', mkadt.cstr('samsung,d2s') +
+    set_prop(root, 'compatible', mkadt.cstr('D22AP') +
+             mkadt.cstr('iPhone10,3') +
+             mkadt.cstr('samsung,d2s') +
              mkadt.cstr('samsung,dreamlte') +
              mkadt.cstr('samsung,a5xelte') +
              mkadt.cstr('samsung,exynos9825') +
              mkadt.cstr('AppleARM'))
 
+    wifi_mac = b'\x02\xd2\x53\x98\x25\x01'
     chosen = child(root, 'chosen')
     set_prop(chosen, 'dram-base', mkadt.u64(DRAM_BASE))
     set_prop(chosen, 'dram-size', mkadt.u64(DRAM_SIZE))
     set_prop(chosen, 'firmware-version', mkadt.cstr('d2s-entry'))
     set_prop(chosen, 'system-firmware-version', mkadt.cstr('d2s-entry'))
+    set_prop(chosen, 'mac-address-wifi0', wifi_mac)
 
     cpus = child(root, 'cpus')
     cpu0 = child(cpus, 'cpu0')
@@ -117,6 +121,14 @@ def build(canvas=(FB_W, FB_H)):
          mkadt.cstr('samsung,a5xelte-display')),
         ('canvas-width', mkadt.u32(canvas[0])),
         ('canvas-height', mkadt.u32(canvas[1])),
+    ]))
+
+    # Satisfies launchd _LimitLoadToDeviceTree: ['wlan'] for com.apple.wifid
+    # and MobileGestalt's immediate Wi-Fi MAC lookup during lsd bundle registration.
+    arm_io.children.append(mkadt.node('wlan', [
+        ('device_type', mkadt.cstr('wlan')),
+        ('compatible', mkadt.cstr('wlan-pcie,bcm4375') + mkadt.cstr('wlan,d2s')),
+        ('local-mac-address', wifi_mac),
     ]))
 
     root.children = [n for n in root.children if n.prop('name') not in

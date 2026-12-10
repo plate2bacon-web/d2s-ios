@@ -81,6 +81,8 @@ bool hakios_mali_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_mali_address(uint64_t size, bool executable);
 bool hakios_mali_map(uint64_t gpu, uint64_t phys);
 bool hakios_mali_map_pages(uint64_t gpu, const uint64_t *pas, uint32_t npages);
+bool hakios_mali_map_pages_ro(uint64_t gpu, const uint64_t *pas, uint32_t npages);
+void hakios_mali_flush_phys(uint64_t phys, uint64_t length);
 void hakios_mali_mapped(void);
 void hakios_mali_unmap(uint64_t gpu, uint64_t size);
 void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
@@ -117,11 +119,37 @@ enum {
 	kPanfrostGetParam       = 0x44,
 	kPanfrostGetBOOffset    = 0x45,
 	kPanfrostMadvise        = 0x48,
+	kHakiosMaliWritten      = 0x79,         /* ours: bump IOSurface seed when written by GPU */
+	kHakiosMaliSync         = 0x7a,         /* ours: clean/invalidate range of wired user or surface buffer */
+	kHakiosMaliUserMemory   = 0x7b,         /* ours: wire user task pages into Mali address space */
 	kHakiosMaliSurfaceSeq   = 0x7c,         /* ours: a surface's last job, or "drawing, not yet sent" (struct mali_surface_seq) */
 	kHakiosMaliWait         = 0x7d,         /* ours: wait for a job by its number (struct mali_wait) */
 	kHakiosMaliSurface      = 0x7e,         /* ours, as HakiosGPU's: an IOSurface's memory as a buffer */
 	kHakiosMaliShow         = 0x7f,         /* ours, as HakiosGPU's: a test's pixels onto the panel */
 };
+
+struct mali_user_memory {
+	uint64_t address, size;
+	uint32_t handle;
+	uint32_t flags;
+};
+#define kMaliUserReadOnly       1u
+#define kMaliBufferReadOnly     (1u << 31)
+
+struct mali_sync {
+	uint32_t handle;
+	uint32_t flags;
+	uint64_t offset, size;
+};
+
+struct mali_written {
+	uint32_t handle;
+	uint32_t surface;
+};
+
+#define kMaliSubmitWritten      (1u << 31)
+#define kMaliSubmitSampled      (1u << 30)
+#define kMaliSubmitFlags        (kMaliSubmitWritten | kMaliSubmitSampled)
 
 struct mali_surface {
 	uint32_t surface;                       /* the IOSurface's ID */
@@ -213,7 +241,19 @@ struct mali_buffer {
 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
 	uint32_t dontneed;                      /* B1L-0247: Mesa's cache marked it purgeable (PANFROST_MADV_DONTNEED) */
 	uint32_t purged;                        /* B1L-0258: its memory was taken back; the handle waits for GEM_CLOSE */
+	bool user;                              /* client pages wired for VK_EXT_external_memory_host */
 };
+
+static inline void
+sweet_surface_bump_seed(MiniIOSurface * s)
+{
+	if (s != NULL && s->state != NULL) {
+		uint8_t * st = (uint8_t *) s->state->getBytesNoCopy();
+		if (st != NULL) {
+			__atomic_fetch_add((uint32_t *)(st + 0xc), 1u, __ATOMIC_RELEASE);
+		}
+	}
+}
 
 static IOLock * gMaliLock;
 
@@ -242,7 +282,7 @@ b2l_mali_purge(uint64_t want)
 		}
 		for (uint32_t h = 0; h < MALI_BUFFERS && back < want; h++) {
 			struct mali_buffer * b = &table[h];
-			if (b->memory == NULL || b->surface != NULL || !b->dontneed || b->purged) {
+			if (b->memory == NULL || b->surface != NULL || b->user || !b->dontneed || b->purged) {
 				continue;
 			}
 			/* B1L-0317: still mapped in the program (Mesa's cache keeps its mapping since B1L-0306; each IOMemoryMap
@@ -455,6 +495,7 @@ class HakiosMaliUserClient : public IOUserClient
 	struct mali_buffer *    fBuffers;               /* handle n is fBuffers[n - 1] */
 	uint32_t                fNextBuffer;
 	uint32_t                fSubmits, fFailed, fRequests;
+	task_t                  fTask;
 
 	struct mali_buffer * buffer(uint32_t handle);
 	void freeBuffer(struct mali_buffer * b);
@@ -462,8 +503,12 @@ class HakiosMaliUserClient : public IOUserClient
 	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
 	    uint32_t flags, uint64_t backed = ~0ull);
 	IOReturn surfaceBuffer(struct mali_surface * request);
+	IOReturn userBuffer(struct mali_user_memory * request);
+	IOReturn syncBuffer(const struct mali_sync * request);
 
 public:
+	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -473,6 +518,26 @@ public:
 };
 
 OSDefineMetaClassAndStructors(HakiosMaliUserClient, IOUserClient);
+
+bool
+HakiosMaliUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+		return false;
+	}
+	fTask = owningTask;
+	return true;
+}
+
+bool
+HakiosMaliUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
+		return false;
+	}
+	fTask = owningTask;
+	return true;
+}
 
 bool
 HakiosMaliUserClient::start(IOService * provider)
@@ -516,6 +581,9 @@ HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
 	}
 	hakios_mali_unmap(b->address, b->size);
 	OSAddAtomic64(-(SInt64)b->size, (volatile SInt64 *)&gMaliLiveBytes);   /* B1L-0119 */
+	if (b->user) {
+		b->memory->complete();
+	}
 	b->memory->release();
 	if (b->surface != NULL) {
 		MiniIOSurfaceDrop(b->surface);
@@ -575,7 +643,9 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 				}
 			}
 			if (mapped && batch > 0) {
-				mapped = hakios_mali_map_pages(b->address + base_off, pas, batch);
+				mapped = (flags & kMaliBufferReadOnly) ?
+				    hakios_mali_map_pages_ro(b->address + base_off, pas, batch) :
+				    hakios_mali_map_pages(b->address + base_off, pas, batch);
 			}
 		}
 	}
@@ -780,6 +850,104 @@ HakiosMaliUserClient::surfaceBuffer(struct mali_surface * request)
 }
 
 IOReturn
+HakiosMaliUserClient::userBuffer(struct mali_user_memory * request)
+{
+	IOMemoryDescriptor * memory;
+	struct mali_buffer * b;
+	IOReturn prepared;
+	bool readOnly = false;
+
+	if ((request->address & PAGE_MASK) || (request->size & PAGE_MASK) || request->size == 0 ||
+	    request->size > MALI_BUFFER_MAX || fTask == NULL) {
+		return kIOReturnBadArgument;
+	}
+	memory = IOMemoryDescriptor::withAddressRange(request->address, request->size, kIODirectionInOut, fTask);
+	if (memory == NULL) {
+		return kIOReturnNoMemory;
+	}
+	prepared = memory->prepare();
+	if (prepared != kIOReturnSuccess) {
+		memory->release();
+		memory = IOMemoryDescriptor::withAddressRange(request->address, request->size, kIODirectionOut, fTask);
+		if (memory == NULL) {
+			return kIOReturnNoMemory;
+		}
+		readOnly = true;
+		prepared = memory->prepare();
+	}
+	if (prepared != kIOReturnSuccess) {
+		static uint32_t said;
+		if (said++ < 8) {
+			IOLog("HakiosMali: client pages at %#llx (%llu bytes) cannot be wired: %#x\n",
+			    request->address, request->size, prepared);
+		}
+		memory->release();
+		return kIOReturnVMError;
+	}
+	IOLockLock(gMaliLock);
+	b = newBuffer(memory, 0, request->size, &request->handle,
+	    PANFROST_BO_NOEXEC | (readOnly ? kMaliBufferReadOnly : 0));
+	if (b != NULL) {
+		b->memory = memory;
+		b->user = true;
+		hakios_mali_tag(b->address, 3, 0, 0, 0, 0, 0);
+	}
+	IOLockUnlock(gMaliLock);
+	if (b == NULL) {
+		memory->complete();
+		memory->release();
+		return kIOReturnNoMemory;
+	}
+	request->flags = readOnly ? kMaliUserReadOnly : 0;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
+{
+	IOMemoryDescriptor * memory = NULL;
+	struct mali_buffer * b;
+	uint64_t end;
+
+	if (request->flags != 0) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(gMaliLock);
+	b = buffer(request->handle);
+	if (b == NULL || request->offset >= b->size) {
+		IOLockUnlock(gMaliLock);
+		return b == NULL ? kIOReturnNotFound : kIOReturnBadArgument;
+	}
+	end = request->size > b->size - request->offset ? b->size : request->offset + request->size;
+	if (b->user) {
+		memory = b->memory;
+		memory->retain();
+	} else if (b->surface != NULL && gMaliFlush && b->surface->mapCache != kIOMapWriteCombineCache &&
+	    request->offset < b->surface->allocSize) {
+		uintptr_t kva = b->surface->kernelAddress();
+		if (kva != 0) {
+			uint64_t stop = end < b->surface->allocSize ? end : b->surface->allocSize;
+			FlushPoC_DcacheRegion((vm_offset_t)(kva + request->offset), (size_t)(stop - request->offset));
+		}
+	}
+	IOLockUnlock(gMaliLock);
+	for (uint64_t at = request->offset; memory != NULL && at < end;) {
+		IOByteCount length = 0;
+		addr64_t phys = memory->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
+		if (phys == 0 || length == 0) {
+			break;
+		}
+		if (length > end - at) {
+			length = (IOByteCount)(end - at);
+		}
+		hakios_mali_flush_phys(phys, length);
+		at += length;
+	}
+	OSSafeReleaseNULL(memory);
+	return kIOReturnSuccess;
+}
+
+IOReturn
 HakiosMaliUserClient::clientClose(void)
 {
 	IOLockLock(gMaliLock);
@@ -827,9 +995,9 @@ HakiosMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, I
 		 * buffer again each time it takes it back from its cache, and backboardd's render thread spent most of its
 		 * time in the kernel on those faults (0292: ~30000 a second, in panfrost_bo_create's bzero and
 		 * panfrost_emit_const_buf's memcpy). An imported IOSurface's memory is left as it was. */
-		if (b->surface == NULL) {
+		if (b->surface == NULL && !b->user) {
 			*options = kIOMapPrefault;
-		} else if (!__atomic_exchange_n(&b->surface->cpuMapped, true, __ATOMIC_SEQ_CST)) {
+		} else if (b->surface != NULL && !__atomic_exchange_n(&b->surface->cpuMapped, true, __ATOMIC_SEQ_CST)) {
 			static unsigned said;   /* B1L-0351 */
 
 			if (said++ < 40) {
@@ -860,6 +1028,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		struct mali_surface surface;
 		struct mali_wait waitseq;
 		struct mali_surface_seq sseq;
+		struct mali_user_memory user;
+		struct mali_sync sync;
+		struct mali_written written;
 	} r;
 	size_t size = args->structureInputSize;
 	struct mali_buffer * b;
@@ -910,6 +1081,17 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		}
 		return ret;
 	}
+	if (selector == kHakiosMaliSync) {
+		return syncBuffer(&r.sync);
+	}
+	if (selector == kHakiosMaliUserMemory) {
+		ret = userBuffer(&r.user);
+		if (ret == kIOReturnSuccess && args->structureOutput != NULL && args->structureOutputSize >= size) {
+			memcpy(args->structureOutput, &r, size);
+			args->structureOutputSize = (uint32_t) size;
+		}
+		return ret;
+	}
 	IOLockLock(gMaliLock);
 	if (fRequests++ < 4) {                  /* B2L: 4, not 32: every line also lands on the boot console */
 		IOLog("HakiosMali: request %#x, %zu bytes\n", selector, size);
@@ -949,7 +1131,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				break;
 			}
 			for (uint32_t k = 0; k < n; k++) {
-				b = buffer(handles[k]);
+				b = buffer(handles[k] & ~kMaliSubmitFlags);
 				if (b != NULL && b->surface != NULL) {
 					flushBeforeJob(b->surface);
 				}
@@ -967,11 +1149,17 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				break;
 			}
 			for (uint32_t k = 0; k < n; k++) {
-				b = buffer(handles[k]);
+				uint32_t raw_h = handles[k];
+				b = buffer(raw_h & ~kMaliSubmitFlags);
 				if (b != NULL) {
 					b->last_seq = seq;
 					if (b->surface != NULL) {
-						b->surface->maliSeq = seq;      /* (HakiosMaliDrawn) */
+						if (!(raw_h & kMaliSubmitSampled) || (raw_h & kMaliSubmitWritten)) {
+							b->surface->maliSeq = seq;      /* (HakiosMaliDrawn) */
+						}
+						if (raw_h & kMaliSubmitWritten) {
+							sweet_surface_bump_seed(b->surface);
+						}
 					}
 				}
 			}
@@ -979,6 +1167,14 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		r.submit.jc = seq;
 		break;
 	}
+	case kHakiosMaliWritten:
+		b = buffer(r.written.handle);
+		if (b == NULL || b->surface == NULL || b->surface->id != r.written.surface) {
+			ret = kIOReturnNotFound;
+		} else {
+			sweet_surface_bump_seed(b->surface);
+		}
+		break;
 	case kHakiosMaliSurface:
 		ret = surfaceBuffer(&r.surface);
 		break;

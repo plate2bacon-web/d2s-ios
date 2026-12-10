@@ -48,8 +48,8 @@ b2l_metal_accel_start(void)
 	int ui = 1;
 	(void)PE_parse_boot_argn("b2l_metal_ui", &ui, sizeof(ui));
 	accel->setName("D2SMetal");
-	accel->setProperty("MetalPluginName", ui ? "D2SMetalv1" : "D2SMetalOff");
-	accel->setProperty("MetalPluginClassName", ui ? "B2LMetalUIDevice" : "HakiosMetalDevice");
+	accel->setProperty("MetalPluginName", ui ? "HakiosMetal" : "D2SMetalOff");
+	accel->setProperty("MetalPluginClassName", "HakiosMetalDevice");
 	accel->setProperty("IOClass", "IOAcceleratorES");
 	if (!accel->attach(platform) || !accel->start(platform)) {
 		IOLog("D2S METAL: IOAcceleratorES did not start\n");
@@ -60,7 +60,7 @@ b2l_metal_accel_start(void)
 	b2l_accel = accel;
 	accel->release();
 	IOLog("D2S METAL: IOAcceleratorES published: MetalPluginName %s (b2l_metal_ui=%d)\n",
-	    ui ? "D2SMetalv1" : "D2SMetalOff", ui);
+	    ui ? "HakiosMetal" : "D2SMetalOff", ui);
 }
 
 void

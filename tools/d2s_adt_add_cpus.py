@@ -27,7 +27,7 @@ import mkadt   # noqa: E402
 import mkadt_d2s  # noqa: E402
 
 # (MPIDR, mkadt_d2s.cpu_node logical index that describes that core)
-ORDER = [(0x100, 6), (0x101, 7), (0x001, 1), (0x002, 2), (0x003, 3), (0x004, 4), (0x005, 5)]
+ORDER = [(0x004, 4), (0x005, 5)]
 
 
 def main():

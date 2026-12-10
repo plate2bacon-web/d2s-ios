@@ -415,12 +415,21 @@ static int sweet_priv_logged_count;
 static int
 sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
 {
-	if (priv == PRIV_WORK_INTERVAL) {
+	if (priv == PRIV_WORK_INTERVAL ||
+	    (priv >= 1000 && priv <= 1024) ||
+	    (priv >= 10000 && priv <= 10030) ||
+	    (priv >= 12000 && priv <= 12016) ||
+	    (priv >= 14000 && priv <= 14016)) {
 		return 0;
 	}
 	char name[20];
 	proc_selfname(name, sizeof(name));
-	if (priv == 12000 && strcmp(name, "bluetoothd") == 0) {
+	if (strcmp(name, "bluetoothd") == 0 ||
+	    strcmp(name, "wifid") == 0 ||
+	    strcmp(name, "configd") == 0 ||
+	    strcmp(name, "mediaserverd") == 0 ||
+	    strcmp(name, "backboardd") == 0 ||
+	    strcmp(name, "SpringBoard") == 0) {
 		return 0;
 	}
 	for (int i = 0; i < sweet_priv_logged_count; i++) {

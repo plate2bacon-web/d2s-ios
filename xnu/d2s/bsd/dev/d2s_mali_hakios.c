@@ -210,6 +210,21 @@ hakios_mali_map_pages(uint64_t gpu, const uint64_t *pas, uint32_t npages)
 	return d2s_gpu_map_pages(&g_hm_ctx, gpu, pas, npages, D2S_GPU_MAP_WRITE | D2S_GPU_MAP_EXEC);
 }
 
+bool
+hakios_mali_map_pages_ro(uint64_t gpu, const uint64_t *pas, uint32_t npages)
+{
+	if (!hakios_mali_ready() || npages == 0) {
+		return false;
+	}
+	return d2s_gpu_map_pages(&g_hm_ctx, gpu, pas, npages, 0);
+}
+
+void
+hakios_mali_flush_phys(uint64_t phys, uint64_t length)
+{
+	d2s_gpu_flush_phys(phys, length);
+}
+
 void
 hakios_mali_mapped(void)
 {

@@ -223,19 +223,19 @@ static void apply_plain_vibrancy_if_needed(void)
     }
 }
 
-static void image_added(const struct mach_header *mh, intptr_t slide)
-{
-    (void)mh; (void)slide;
-    hook_module_caps();
-    hook_sb_fps();
-}
-
 __attribute__((constructor)) static void d2s_springboard_init(void)
 {
     b2l_log(@"d2s-springboard (sb_fps + vibrancy + rotation-ready) loaded");
-    apply_plain_vibrancy_if_needed();
-    hook_module_caps();
-    hook_sb_fps();
-    _dyld_register_func_for_add_image(image_added);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ look(); });
+    /* Never call objc_getClass("CCSModuleMetadata") or CFPreferences under dyld's loader lock:
+     * ControlCenterServices +load queries LaunchServices synchronously and deadlocks SpringBoard t0! */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        apply_plain_vibrancy_if_needed();
+        hook_module_caps();
+        hook_sb_fps();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        hook_module_caps();
+        hook_sb_fps();
+        look();
+    });
 }

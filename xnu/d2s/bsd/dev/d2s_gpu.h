@@ -64,6 +64,7 @@ bool d2s_gpu_get_param(uint32_t which, uint64_t *value); /* Linux DRM_PANFROST_P
 bool d2s_gpu_alloc(uint32_t size, struct d2s_gpu_mem *m);
 void d2s_gpu_free(struct d2s_gpu_mem *m);
 void d2s_gpu_flush(vm_offset_t va, uint32_t len);	/* write back + invalidate */
+void d2s_gpu_flush_phys(uint64_t phys, uint64_t len);	/* write back + invalidate by PA */
 uint64_t d2s_gpu_kva_to_pa(vm_offset_t va);
 bool d2s_gpu_ctx_init(struct d2s_gpu_ctx *c);
 void d2s_gpu_ctx_destroy(struct d2s_gpu_ctx *c);

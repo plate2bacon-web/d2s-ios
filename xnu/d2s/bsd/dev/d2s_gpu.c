@@ -177,6 +177,22 @@ d2s_gpu_flush(vm_offset_t va, uint32_t len)
 	flush_dcache64((addr64_t)va, len, FALSE);
 }
 
+void
+d2s_gpu_flush_phys(uint64_t phys, uint64_t len)
+{
+	while (len != 0) {
+		uint64_t n = PAGE_SIZE - (phys & PAGE_MASK);
+		if (n > len) {
+			n = len;
+		}
+		if (pmap_valid_address(phys)) {
+			flush_dcache64((addr64_t)phystokv(phys), (unsigned)n, FALSE);
+		}
+		phys += n;
+		len -= n;
+	}
+}
+
 /* Physical address of one byte of wired kernel memory. */
 uint64_t
 d2s_gpu_kva_to_pa(vm_offset_t va)
@@ -666,6 +682,10 @@ d2s_gpu_get_param(uint32_t which, uint64_t *value)
 	}
 	case 40: /* AFBC_FEATURES (0 = AFBC supported on arch >= 5) */
 		*value = 0;
+		return true;
+	case 0x7900: /* kMaliParamWrittenHandles */
+	case 0x7901: /* kMaliParamSampledHandles */
+		*value = 1;
 		return true;
 	default:
 		if (which >= 22 && which <= 37) { /* JS_FEATURES0..15 */

@@ -1,0 +1,503 @@
+panvk: VK_EXT_external_memory_host on Darwin, for the pages of IOSurfaces and of the process's own
+
+Applied by tools/mk-panvk.sh only, after tools/mesa/*.patch and the panvk patches before it, to Mesa 25.0.7 (Mesa's own
+licence, MIT, applies to the lines it adds). Written for Scion, after tools/mesa/turnip-darwin.patch's import for Turnip.
+
+Why. Metal's no-copy buffers (newBufferWithBytesNoCopy:), and every texture over an IOSurface, which the frontend
+(userland/src/metalvk) makes a no-copy buffer over the surface's pages, are imports of host memory. PanVK imported none, so
+metal2vulkan made each one a buffer of its own memory and copied the caller's bytes in and out around every command buffer
+(tools/metal/m2v/0002, 0006). The window server on Metal ran at 115 to 166% CPU, idle or not, against GLES's 20 to 72%
+(build 54); on build 55, with the surfaces imported, its 137 other no-copy buffers still cost 78 ms a commit copied in and
+48 ms compared out (docs/metal.md, phases 5 and 6).
+
+What. On Darwin, PanVK offers VK_EXT_external_memory_host, minImportedHostPointerAlignment 16 KiB (a page of Darwin's on
+arm64):
+  - An IOSurface's pages, which the frontend told src/hakios-drm of (hakios_drm_host_surface), are imported as the surface's
+    buffer, which HakiosMali makes by its ID (kHakiosMaliSurface, what pan_kmod_bo_import already does with a surface ID on
+    Darwin), in the one coherent memory type: HakiosMali cleans and invalidates a surface's lines when a submission names
+    it and when the display or a WAIT_BO waits for it. A surface whose pixels do not start at its first page, or that is
+    smaller than the import, is refused.
+  - Other whole pages of the process's own are wired by HakiosMali as a buffer (its request 0x7b, hakios_drm_user_memory,
+    pan_kmod_bo_import_user), in a second memory type, HOST_VISIBLE | HOST_CACHED and not coherent (pages the process may
+    only read, for the GPU to read only: a job that writes one faults): the Mali does not see the processors' caches, so
+    vkFlushMappedMemoryRanges and vkInvalidateMappedMemoryRanges have the kernel clean and invalidate the lines of such
+    memory (HakiosMali's request 0x7a, hakios_drm_sync), which metal2vulkan calls around a command buffer's use of it
+    (0001, 0008). Memory allocated in that type without an import is the first type's.
+  - Pages of that kind that no processor can write any more (hakios_drm_host_pages_sealed: read-only for good in their
+    maximum protection, private, their memory held by nothing else) are cleaned once, at the import, and their flushes
+    and invalidates are nothing to do after: the GPU sees them read-only too. The window server's decoded images are
+    such pages (9 MB, 6.9 MB and 1.7 MB on the home screen), which were cleaned at every frame, about 180 MB a second
+    idle (scion-kernel docs/metal.md, phase 9).
+  - Only where the kernel has request 0x7a (asked once, of no buffer: ENOENT, not ENOSYS). The process cannot keep the
+    lines itself at any useful speed: iOS's sys_dcache_flush() is a DSB alone, and its own DC CIVAC traps with the Exynos
+    M3s up (xnu patch 1511), at about 0.67 us a line, which is slower than metal2vulkan's copy. On a kernel without the
+    request, those pages are refused, and copied as before. tools/metal/vk_hostcoh.c checks it line by line: with every
+    line cleaned and invalidated around each job, nothing is lost; with sys_dcache_flush(), most lines are.
+  - vkGetMemoryHostPointerPropertiesEXT: the coherent type for a surface's pages, the cached one for other whole pages
+    (where they are imported at all).
+  - Buffers and images take either type; external buffer properties and linear 2D images are importable from host
+    allocations, never exported.
+  - vkMapMemory of imported memory is the caller's pointer, and is never unmapped here.
+  - Images of host pages are 2D and linear: VK_IMAGE_TILING_LINEAR, or DRM_FORMAT_MOD_LINEAR at the caller's rows
+    (VkImageDrmFormatModifierExplicitCreateInfoEXT), which metal2vulkan asks for where a surface's rows are not the
+    driver's own (docs/metal.md, phase 7); the image format query takes no other modifier.
+  - Such an image asks 64 bytes of alignment, not a page (Mesa's own minimum for a linear surface), and 16 on a Bifrost
+    v6 GPU where it is no storage image: so a texture over a no-copy buffer at the caller's offset in its pages is the
+    image itself, not a shadow copied at each use. Measured on the Galaxy S9+'s Mali-G72 with metal_tri --texel-buffer
+    (scion-kernel docs/metal.md, phase 9): RGBA8 and A8 textures at offsets 16 to 6912 with rows of 224, 288 and 720
+    bytes are sampled, blitted into and rendered to right; Metal itself takes no offset below 16. A storage image keeps
+    64 bytes: v6's attribute buffer, through which it is written, has no lower 6 bits of its pointer.
+Anything refused (VK_ERROR_INVALID_EXTERNAL_HANDLE) metal2vulkan copies, as before.
+
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -232,6 +232,12 @@
+       .EXT_custom_border_color = true,
+       .EXT_depth_clip_enable = true,
+       .EXT_external_memory_dma_buf = true,
++#ifdef __APPLE__
++      /* the memory of IOSurfaces, by their address (src/hakios-drm:
++       * hakios_drm_host_surface), and other pages of the process's own
++       * (hakios_drm_user_memory; panvk_device_memory.c) */
++      .EXT_external_memory_host = true,
++#endif
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -846,6 +852,12 @@
+       /* VK_EXT_custom_border_color */
+       .maxCustomBorderColorSamplers = 32768,
+ 
++#ifdef __APPLE__
++      /* VK_EXT_external_memory_host: an IOSurface's pages or the process's
++       * own, whole ones of Darwin's (16 KiB on arm64) */
++      .minImportedHostPointerAlignment = (uint64_t)getpagesize(),
++#endif
++
+       /* VK_EXT_graphics_pipeline_library */
+       .graphicsPipelineLibraryFastLinking = true,
+       .graphicsPipelineLibraryIndependentInterpolationDecoration = true,
+@@ -1120,11 +1132,26 @@
+       .memoryHeapCount = 1,
+       .memoryHeaps[0].size = get_system_heap_size(),
+       .memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
++#ifdef __APPLE__
++      .memoryTypeCount = 2,
++#else
+       .memoryTypeCount = 1,
++#endif
+       .memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+       .memoryTypes[0].heapIndex = 0,
++#ifdef __APPLE__
++      /* Host memory imported from this process's own pages
++       * (VK_EXT_external_memory_host, panvk_device_memory.c): cached as the
++       * process has them, which the Mali does not see through the
++       * processors' caches, so flushed and invalidated by whoever uses it.
++       * Memory allocated in it otherwise is the first type's. */
++      .memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++      .memoryTypes[1].heapIndex = 0,
++#endif
+    };
+ }
+ 
+@@ -1469,6 +1496,29 @@
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+ 
++#ifdef __APPLE__
++   /* Host pages (VK_EXT_external_memory_host): rows as the host has them, so
++    * a linear 2D image only, imported and never exported: the driver's own
++    * linear layout, or DRM_FORMAT_MOD_LINEAR at the rows the caller gives
++    * (an IOSurface's rows are often further apart than the driver's: the
++    * window server's 1125-pixel framebuffers at 4608 bytes against 4544). */
++   if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      if (pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
++          (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR &&
++           pImageFormatInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)) {
++         return panvk_errorf(
++            physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++            "host memory is imported only for linear 2D images");
++      }
++      *external_properties = (VkExternalMemoryProperties){
++         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++         .exportFromImportedHandleTypes = 0,
++         .compatibleHandleTypes = handleType,
++      };
++      return VK_SUCCESS;
++   }
++#endif
++
+    if (!(handleType & supported_handle_types)) {
+       return panvk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                           "VkExternalMemoryTypeFlagBits(0x%x) unsupported",
+@@ -1671,6 +1721,12 @@
+       features |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                   VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    }
++#ifdef __APPLE__
++   /* host pages (VK_EXT_external_memory_host), imported only */
++   if (pExternalBufferInfo->handleType ==
++       VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
++      features |= VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++#endif
+ 
+    pExternalBufferProperties->externalMemoryProperties =
+       (VkExternalMemoryProperties){
+--- a/src/panfrost/vulkan/panvk_device_memory.h
++++ b/src/panfrost/vulkan/panvk_device_memory.h
+@@ -20,6 +20,13 @@
+       void *host;
+    } addr;
+ 
++#ifdef __APPLE__
++   /* imported pages of the process's own that no processor can write any
++    * more (hakios_drm_host_pages_sealed): their lines were cleaned at the
++    * import, and stay clean */
++   bool host_sealed;
++#endif
++
+    struct {
+       /* Don't use this pointer, it's only to have user memory dumped when
+        * PANVK_DEBUG=dump. */
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -13,9 +13,72 @@
+ 
+ #include "vk_log.h"
+ 
++#ifdef __APPLE__
++#include <errno.h>
++#include "util/u_atomic.h"
++#include <unistd.h>  /* getpagesize */
++#include <xf86drm.h> /* hakios_drm_host_surface_at, hakios_drm_surface,
++                        hakios_drm_sync, hakios_drm_host_pages_sealed
++                        (src/hakios-drm) */
++
++/* Imported pages of the process's own (the cached type), not an IOSurface's:
++ * the Mali does not see them through the processors' caches. */
++static bool
++panvk_memory_host_cached(const struct panvk_device_memory *mem)
++{
++   return mem->vk.host_ptr != NULL && mem->vk.memory_type_index == 1;
++}
++
++/* Whether the kernel cleans and invalidates a buffer's lines for us
++ * (HakiosMali's request 0x7a): asked once, of no buffer, which a kernel with
++ * the request answers ENOENT and one without it ENOSYS. Without it, pages of
++ * the process's own are not imported: their lines could be kept only by this
++ * process's own DC CIVAC, which traps with the Exynos M3s up (0.67 us a line,
++ * slower than metal2vulkan's copy), as sys_dcache_flush() is a DSB alone. */
++static bool
++panvk_host_pages_syncable(int fd)
++{
++   static int syncable = -1;
++
++   if (p_atomic_read(&syncable) < 0) {
++      int ok = hakios_drm_sync(fd, 0, 0, 0) != 0 && errno == ENOENT;
++      p_atomic_set(&syncable, ok);
++   }
++   return p_atomic_read(&syncable) > 0;
++}
++
++/* Clean and invalidate the processors' lines of a range of such memory, by
++ * the kernel (hakios_drm_sync): what the host wrote goes out to memory for the
++ * GPU, and what the GPU wrote is read from memory, not from stale lines. */
++static void
++panvk_memory_host_sync(struct panvk_device *device, uint32_t count,
++                       const VkMappedMemoryRange *ranges)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      VK_FROM_HANDLE(panvk_device_memory, mem, ranges[i].memory);
++
++      /* sealed pages: nothing has written them since the import's clean,
++       * and the GPU, which sees them read-only, cannot either */
++      if (mem == NULL || !panvk_memory_host_cached(mem) || mem->host_sealed)
++         continue;
++
++      VkDeviceSize size = vk_device_memory_range(&mem->vk, ranges[i].offset,
++                                                 ranges[i].size);
++      ASSERTED int ret = hakios_drm_sync(device->kmod.dev->fd,
++                                         pan_kmod_bo_handle(mem->bo),
++                                         ranges[i].offset, size);
++      assert(ret == 0);
++   }
++}
++#endif
++
+ static void *
+ panvk_memory_mmap(struct panvk_device_memory *mem)
+ {
++   /* imported host memory: its own pages are the mapping */
++   if (!mem->addr.host && mem->vk.host_ptr)
++      mem->addr.host = mem->vk.host_ptr;
++
+    if (!mem->addr.host) {
+       void *addr = pan_kmod_bo_mmap(mem->bo, 0, pan_kmod_bo_size(mem->bo),
+                                     PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+@@ -31,6 +94,11 @@
+ static void
+ panvk_memory_munmap(struct panvk_device_memory *mem)
+ {
++   if (mem->addr.host && mem->addr.host == mem->vk.host_ptr) {
++      mem->addr.host = NULL;     /* (the caller's pages: not ours to unmap) */
++      return;
++   }
++
+    if (mem->addr.host) {
+       ASSERTED int ret =
+          os_munmap((void *)mem->addr.host, pan_kmod_bo_size(mem->bo));
+@@ -78,6 +146,15 @@
+    if (fd_info && !fd_info->handleType)
+       fd_info = NULL;
+ 
++#ifdef __APPLE__
++   const VkImportMemoryHostPointerInfoEXT *host_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++
++   if (host_info && !host_info->handleType)
++      host_info = NULL;
++#endif
++
+    if (fd_info) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -88,6 +165,57 @@
+          result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+          goto err_destroy_mem;
+       }
++#ifdef __APPLE__
++   } else if (host_info) {
++      /* An IOSurface's pages, which the frontend told src/hakios-drm of
++       * (hakios_drm_host_surface): HakiosMali makes a buffer of the
++       * surface by its ID, the pages the surface is mapped at here
++       * (pan_kmod_bo_import takes the ID as a dma-buf's fd), in the
++       * coherent type (HakiosMali cleans and invalidates a surface's lines
++       * when a submission names it and when its job is waited for). A
++       * surface whose pixels do not start at its first page, or that is
++       * smaller than the import, is refused.
++       * Any other pages, in the cached type, where the kernel keeps their
++       * lines (vkFlushMappedMemoryRanges and vkInvalidateMappedMemoryRanges
++       * ask it to: panvk_memory_host_sync): HakiosMali wires them as a buffer
++       * (pan_kmod_bo_import_user); pages the process may only read, for
++       * the GPU to read only. */
++      uint32_t surface = hakios_drm_host_surface_at(
++         host_info->pHostPointer, pAllocateInfo->allocationSize);
++      struct hakios_drm_surface described = {.surface = surface};
++      const uintptr_t page = (uintptr_t)getpagesize() - 1;
++
++      if (surface != 0) {
++         if (hakios_drm_surface(device->kmod.dev->fd, &described) ||
++             described.offset != 0 ||
++             described.size < pAllocateInfo->allocationSize) {
++            result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++            goto err_destroy_mem;
++         }
++         mem->bo = pan_kmod_bo_import(device->kmod.dev, (int)surface, 0);
++      } else if (pAllocateInfo->memoryTypeIndex == 1 &&
++                 panvk_host_pages_syncable(device->kmod.dev->fd) &&
++                 ((uintptr_t)host_info->pHostPointer & page) == 0 &&
++                 (pAllocateInfo->allocationSize & page) == 0) {
++         mem->bo = pan_kmod_bo_import_user(device->kmod.dev,
++                                           host_info->pHostPointer,
++                                           pAllocateInfo->allocationSize);
++         /* Pages no processor can write any more (read-only for good,
++          * mapped only here: CoreAnimation's decoded images) are cleaned
++          * once, now, for what was written before; flushes of them are
++          * then nothing to do (panvk_memory_host_sync). */
++         if (mem->bo && hakios_drm_host_pages_sealed(
++                           host_info->pHostPointer,
++                           pAllocateInfo->allocationSize) &&
++             hakios_drm_sync(device->kmod.dev->fd, pan_kmod_bo_handle(mem->bo),
++                             0, pAllocateInfo->allocationSize) == 0)
++            mem->host_sealed = true;
++      }
++      if (!mem->bo) {
++         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto err_destroy_mem;
++      }
++#endif
+    } else {
+       mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
+                                   can_be_exported ? NULL : device->kmod.vm,
+@@ -283,6 +411,11 @@
+ panvk_FlushMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
+                               const VkMappedMemoryRange *pMemoryRanges)
+ {
++#ifdef __APPLE__
++   VK_FROM_HANDLE(panvk_device, device, _device);
++
++   panvk_memory_host_sync(device, memoryRangeCount, pMemoryRanges);
++#endif
+    return VK_SUCCESS;
+ }
+ 
+@@ -290,6 +423,11 @@
+ panvk_InvalidateMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
+                                    const VkMappedMemoryRange *pMemoryRanges)
+ {
++#ifdef __APPLE__
++   VK_FROM_HANDLE(panvk_device, device, _device);
++
++   panvk_memory_host_sync(device, memoryRangeCount, pMemoryRanges);
++#endif
+    return VK_SUCCESS;
+ }
+ 
+@@ -326,6 +464,32 @@
+    return VK_SUCCESS;
+ }
+ 
++#ifdef __APPLE__
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetMemoryHostPointerPropertiesEXT(
++   VkDevice _device, VkExternalMemoryHandleTypeFlagBits handleType,
++   const void *pHostPointer,
++   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
++      return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* the coherent type for an IOSurface's pages, the cached one for other
++    * whole pages of the process's own where the kernel keeps their lines
++    * (panvk_AllocateMemory) */
++   if (hakios_drm_host_surface_at(pHostPointer, 0) != 0)
++      pMemoryHostPointerProperties->memoryTypeBits = 1;
++   else if (((uintptr_t)pHostPointer & ((uintptr_t)getpagesize() - 1)) == 0 &&
++            panvk_host_pages_syncable(device->kmod.dev->fd))
++      pMemoryHostPointerProperties->memoryTypeBits = 2;
++   else
++      pMemoryHostPointerProperties->memoryTypeBits = 0;
++   return VK_SUCCESS;
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_GetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory memory,
+                                 VkDeviceSize *pCommittedMemoryInBytes)
+--- a/src/panfrost/vulkan/panvk_buffer.c
++++ b/src/panfrost/vulkan/panvk_buffer.c
+@@ -36,7 +36,12 @@
+    const uint64_t align = 64;
+    const uint64_t size = align64(pInfo->pCreateInfo->size, align);
+ 
++#ifdef __APPLE__
++   /* (and the cached type of imported host pages: panvk_physical_device.c) */
++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 3;
++#else
+    pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
++#endif
+    pMemoryRequirements->memoryRequirements.alignment = align;
+    pMemoryRequirements->memoryRequirements.size = size;
+ 
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -427,7 +427,7 @@
+ {
+    VK_FROM_HANDLE(panvk_image, image, pInfo->image);
+ 
+-   const uint64_t alignment = 4096;
++   uint64_t alignment = 4096;
+    const VkImagePlaneMemoryRequirementsInfo *plane_info =
+       vk_find_struct_const(pInfo->pNext, IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+    const bool disjoint = is_disjoint(image);
+@@ -438,7 +438,33 @@
+       disjoint ? image->planes[plane].layout.data_size :
+       panvk_image_get_total_size(image);
+ 
++#ifdef __APPLE__
++   /* (and the cached type of imported host pages: panvk_physical_device.c) */
++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 3;
++
++   /* A linear image of host allocations is bound where the caller's texels
++    * are, inside its pages, not at a page of its own: as far as the hardware
++    * allows. Mesa's linear layout asks 64 bytes of a surface's address
++    * (format_minimum_alignment, pan_layout.c); a Bifrost v6 GPU (the Galaxy
++    * S9's Mali-G72) samples such a texture, copies into it and renders to it
++    * at any 16 bytes, with rows any multiple of the texel apart (scion-kernel
++    * metal_tri --texel-buffer, --blit and --render: offsets 16 to 6912, rows
++    * of 224, 288 and 720 bytes), which is Metal's own floor for a texture
++    * over a buffer. A storage image keeps the 64 bytes: its attribute
++    * buffer's pointer has no lower 6 bits (Attribute Buffer, v6.xml). */
++   if ((image->vk.external_handle_types &
++        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) &&
++       image->planes[plane].layout.modifier == DRM_FORMAT_MOD_LINEAR) {
++      const struct panvk_physical_device *phys_dev =
++         to_panvk_physical_device(image->vk.base.device->physical);
++      const bool storage = image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT;
++
++      alignment =
++         pan_arch(phys_dev->kmod.props.gpu_prod_id) == 6 && !storage ? 16 : 64;
++   }
++#else
+    pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
++#endif
+    pMemoryRequirements->memoryRequirements.alignment = alignment;
+    pMemoryRequirements->memoryRequirements.size = size;
+ 
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -560,6 +560,13 @@
+ struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd,
+                                        uint32_t flags);
+ 
++#ifdef __APPLE__
++/* Pages of this process's own, whole ones, as a buffer (src/hakios-drm:
++ * hakios_drm_user_memory, HakiosMali's request 0x7b): Linux's userptr. */
++struct pan_kmod_bo *pan_kmod_bo_import_user(struct pan_kmod_dev *dev,
++                                            void *address, size_t size);
++#endif
++
+ static inline int
+ pan_kmod_bo_export(struct pan_kmod_bo *bo)
+ {
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -149,6 +149,41 @@
+    return (bo->flags & mask) == (flags & mask);
+ }
+ 
++#ifdef __APPLE__
++struct pan_kmod_bo *
++pan_kmod_bo_import_user(struct pan_kmod_dev *dev, void *address, size_t size)
++{
++   struct pan_kmod_bo *bo = NULL;
++   struct pan_kmod_bo **slot;
++   uint32_t handle;
++
++   simple_mtx_lock(&dev->handle_to_bo.lock);
++
++   if (hakios_drm_user_memory(dev->fd, address, size, &handle))
++      goto err_unlock;
++
++   /* a new buffer every time: the kernel makes one for each request */
++   slot = util_sparse_array_get(&dev->handle_to_bo.array, handle);
++   if (!slot || *slot)
++      goto err_close_handle;
++
++   bo = dev->ops->bo_import(dev, handle, size, 0);
++   if (!bo)
++      goto err_close_handle;
++
++   *slot = bo;
++   simple_mtx_unlock(&dev->handle_to_bo.lock);
++   return bo;
++
++err_close_handle:
++   drmCloseBufferHandle(dev->fd, handle);
++
++err_unlock:
++   simple_mtx_unlock(&dev->handle_to_bo.lock);
++   return NULL;
++}
++#endif
++
+ struct pan_kmod_bo *
+ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd, uint32_t flags)
+ {

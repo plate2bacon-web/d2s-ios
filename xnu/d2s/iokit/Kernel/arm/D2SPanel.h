@@ -191,7 +191,7 @@ static uint32_t b2l_aor_for(uint32_t nits16)
 /* called by AppleARMBacklight::setProperties (backboardd): stores the wish, never touches the panel */
 extern "C" void b2l_panel_request(uint32_t nits16, bool from_nvram)
 {
-    if (b2l_bl_req_lock == NULL) return;
+    if (b2l_bl_req_lock == NULL || nits16 == 0) return;
     IOLockLock(b2l_bl_req_lock);
     if (!from_nvram || !b2l_bl_req_live) {
         b2l_bl_req = nits16;
