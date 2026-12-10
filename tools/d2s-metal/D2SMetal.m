@@ -1,4 +1,4 @@
-/*
+﻿/*
  * D2SMetal: the Metal plug-in for the Galaxy Note 10+ (d2s), Mali-G76.
  *
  * Metal finds the IOKit service of class IOAcceleratorES (kernel patch 0138),
@@ -61,6 +61,9 @@ gpu(void)
 	return gConn;
 }
 
+#include <fcntl.h>
+#include <unistd.h>
+
 static void
 sayc(const char *fmt, ...)
 {
@@ -78,6 +81,13 @@ sayc(const char *fmt, ...)
 	if (c != MACH_PORT_NULL) {
 		d2sgpu_log(c, line, len);
 	}
+int fd = open("/var/d2s_metal.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+if (fd >= 0) {
+write(fd, line, strlen(line));
+write(fd, "\n", 1);
+fsync(fd);
+close(fd);
+}
 }
 
 static void
@@ -1284,3 +1294,4 @@ d2sMetalLoad(void)
 	sayc("loaded in %s: D2SMetalDevice registered (queue %s, buffer %s, texture %s, %d protocols)", prog ? prog : "?",
 	    gQueueClass ? "yes" : "no", gBufferClass ? "yes" : "no", gTextureClass ? "yes" : "no", gNProtocols);
 }
+

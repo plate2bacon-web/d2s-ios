@@ -1,4 +1,4 @@
-/*
+﻿/*
  * metaltest.dylib: the Metal bring-up test (tools/d2s-metal/PLAN.md).
  *
  * Inserted into a short-lived system process with d2senv (not backboardd,
@@ -25,6 +25,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "d2sgpu.h"
 
@@ -45,6 +46,13 @@ say(const char *fmt, ...)
 	if (conn != MACH_PORT_NULL) {
 		d2sgpu_log(conn, line, strlen(line));
 	}
+int fd = open("/var/d2s_metal.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+if (fd >= 0) {
+write(fd, line, strlen(line));
+write(fd, "\n", 1);
+fsync(fd);
+close(fd);
+}
 }
 
 static void
@@ -161,3 +169,4 @@ metaltestLoad(void)
 	}
 	say("done");
 }
+
