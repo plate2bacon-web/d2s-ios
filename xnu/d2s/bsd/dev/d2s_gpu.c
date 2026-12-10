@@ -33,6 +33,7 @@
 #include <arm/caches_internal.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
+extern boolean_t pmap_valid_address(pmap_paddr_t addr);
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/board_config.h>
 #include <libkern/libkern.h>
