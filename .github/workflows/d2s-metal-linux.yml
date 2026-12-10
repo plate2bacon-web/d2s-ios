@@ -1,0 +1,47 @@
+﻿name: d2s-metal-linux
+
+on:
+  workflow_dispatch:
+
+jobs:
+  metal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld curl xz-utils file
+      - name: Fetch iPhoneOS16.5.sdk
+        run: |
+          mkdir -p /tmp/sdks
+          curl -fsSL https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz \
+            | tar -xJ -C /tmp/sdks
+          ls -d /tmp/sdks/iPhoneOS*.sdk
+      - name: Build D2SMetal and metaltest.dylib
+        run: |
+          set -euo pipefail
+          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | head -n 1)
+          OUT=tools/d2s-metal/out
+          mkdir -p "$OUT"
+          FLAGS=(
+            -target arm64-apple-ios16.0
+            -isysroot "$SDK"
+            -fuse-ld=lld
+            -O2 -Wall
+            -Itools/d2s-gpu
+          )
+          clang "${FLAGS[@]}" -fno-objc-arc -bundle \
+            -framework Foundation -framework IOKit -framework IOSurface -framework Metal \
+            -o "$OUT/D2SMetal" tools/d2s-metal/D2SMetal.m
+          clang "${FLAGS[@]}" -fobjc-arc -dynamiclib -install_name /usr/lib/metaltest.dylib \
+            -framework Foundation -framework IOKit -framework Metal -framework QuartzCore -framework CoreGraphics \
+            -o "$OUT/metaltest.dylib" tools/d2s-metal/metaltest.m
+          cp tools/d2s-metal/Info.plist "$OUT/Info.plist"
+          file "$OUT/D2SMetal" "$OUT/metaltest.dylib"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d2s-metal
+          path: tools/d2s-metal/out/
