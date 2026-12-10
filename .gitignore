@@ -12,6 +12,7 @@
 /ios16*.img
 /ios16*.img.sha256
 /d2s-userspace-files.bin
+/d2s-*-files.bin
 /d2s_smp.adt
 /.tmp_*
 
