@@ -63,8 +63,7 @@ b2l_metal_accel_start(void)
 	accel->registerService();
 	b2l_accel = accel;
 	accel->release();
-	IOLog("D2S METAL: IOAcceleratorES published: MetalPluginName %s class %s (metal=%d b2l_metal_ui=%d)
-",
+	IOLog("D2S METAL: IOAcceleratorES published: MetalPluginName %s class %s (metal=%d b2l_metal_ui=%d)\n",
 	    plugin_name, plugin_class, d2s_metal, ui);
 }
 
