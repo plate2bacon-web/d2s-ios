@@ -232,11 +232,13 @@ def apply_d2s_psci_idle(xnu_dir: Path) -> None:
     assert tunable_anchor in txt, "Failed to find wfi TUNABLE in osfmk/arm64/cpu.c"
     psci_helpers = tunable_anchor + """
 
-/* D2S Stage 1 PSCI_CPU_SUSPEND (Standby, StateType=0) when display is off. */
+/* D2S PSCI_CPU_SUSPEND idle: 1=Standby (StateType=0), 2=Secondary A75 Power-Down (StateType=1). */
 TUNABLE(unsigned int, d2s_psci_idle, "d2s_psci_idle", 0);
 TUNABLE(uint32_t, d2s_psci_param, "d2s_psci_param", 0);
 extern volatile int d2s_display_off;
+extern void pe_init_fiq(void);
 static volatile int d2s_psci_probed = 0;
+static int64_t d2s_psci_features = -1;
 
 static inline int64_t
 d2s_psci_smc(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
@@ -250,7 +252,7 @@ d2s_psci_smc(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
 \t\t: "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
 \t\t:
 \t\t: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-\t\t  "x12", "x13", "x14", "x15", "x16", "x17", "memory"
+\t\t  "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory"
 \t);
 \treturn (int64_t)x0;
 }
@@ -262,26 +264,50 @@ d2s_psci_smc(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
     wfi_replacement = """#if HAS_RETENTION_STATE
 \t\tarm64_retention_wfi();
 #else
-\t\tif (d2s_psci_idle == 1 && d2s_display_off != 0) {
+\t\tif (d2s_psci_idle != 0 && d2s_display_off != 0) {
 \t\t\tif (!d2s_psci_probed) {
 \t\t\t\td2s_psci_probed = 1;
-\t\t\t\tint64_t feat = d2s_psci_smc(0x8400000aULL, 0xc4000001ULL, 0, 0);
-\t\t\t\tkprintf("D2S PSCI: CPU_SUSPEND features=0x%llx\\n", (unsigned long long)feat);
+\t\t\t\td2s_psci_features = d2s_psci_smc(0x8400000aULL, 0xc4000001ULL, 0, 0);
+\t\t\t\tkprintf("D2S PSCI: CPU_SUSPEND features=0x%llx\\n", (unsigned long long)d2s_psci_features);
 \t\t\t}
-\t\t\tuint64_t state = (uint64_t)(d2s_psci_param & ~(1u << 16));
-\t\t\tint64_t rc = d2s_psci_smc(0xc4000001ULL, state, 0, 0);
-\t\t\tif (rc != 0) {
-\t\t\t\tkprintf("D2S PSCI: CPU_SUSPEND rc=%lld, fallback to wfi\\n", (long long)rc);
-\t\t\t\td2s_psci_idle = 0;
-\t\t\t\t__builtin_arm_wfi();
+\t\t\tif (d2s_psci_idle == 2 && cpu_data_ptr->cpu_number != 0 &&
+\t\t\t    cpu_data_ptr->cpu_reset_handler != 0) {
+\t\t\t\tuint64_t pwr_state = (d2s_psci_param != 0)
+\t\t\t\t    ? (uint64_t)d2s_psci_param
+\t\t\t\t    : ((d2s_psci_features >= 0 && (d2s_psci_features & 2)) ? 0x40000000ULL : 0x00010000ULL);
+\t\t\t\tCleanPoC_Dcache();
+\t\t\t\t__builtin_arm_dsb(DSB_SY);
+\t\t\t\tint64_t rc = d2s_psci_smc(0xc4000001ULL, pwr_state, 0x8f000000ULL,
+\t\t\t\t    (uint64_t)cpu_data_ptr->cpu_number);
+\t\t\t\tif (rc < 0) {
+\t\t\t\t\tkprintf("D2S PSCI: power-down state=0x%llx rc=%lld, fallback to standby\\n",
+\t\t\t\t\t    (unsigned long long)pwr_state, (long long)rc);
+\t\t\t\t\td2s_psci_idle = 1;
+\t\t\t\t\t__builtin_arm_wfi();
+\t\t\t\t}
+\t\t\t} else {
+\t\t\t\tuint64_t state = (uint64_t)(d2s_psci_param & ~(1u << 16));
+\t\t\t\tint64_t rc = d2s_psci_smc(0xc4000001ULL, state, 0, 0);
+\t\t\t\tif (rc != 0) {
+\t\t\t\t\tkprintf("D2S PSCI: standby rc=%lld, fallback to wfi\\n", (long long)rc);
+\t\t\t\t\td2s_psci_idle = 0;
+\t\t\t\t\t__builtin_arm_wfi();
+\t\t\t\t}
 \t\t\t}
 \t\t} else {
 \t\t\t__builtin_arm_wfi();
 \t\t}
 #endif"""
     txt = txt.replace(wfi_anchor, wfi_replacement, 1)
+
+    resume_anchor = "\tif (from_reset) {\n\t\tconfigure_coresight_registers(cpu_data_ptr);\n\t}"
+    assert resume_anchor in txt, "Failed to find from_reset block in cpu_idle_exit"
+    resume_replacement = "\tif (from_reset) {\n\t\tconfigure_coresight_registers(cpu_data_ptr);\n\t\tpe_init_fiq();\n\t}"
+    txt = txt.replace(resume_anchor, resume_replacement, 1)
+
     cpu_c.write_text(txt, encoding="utf-8", newline="\n")
-    print("[*] Applied D2S Stage 1 PSCI_CPU_SUSPEND idle hook to osfmk/arm64/cpu.c")
+    print("[*] Applied D2S Stage 1+2 PSCI_CPU_SUSPEND idle hook to osfmk/arm64/cpu.c")
+
 
 def stage_tree(git_bin: str, repo_root: Path, xnu_dir: Path, verify_only_local: bool = False) -> None:
     patches_dir = repo_root / "xnu" / "patches"
