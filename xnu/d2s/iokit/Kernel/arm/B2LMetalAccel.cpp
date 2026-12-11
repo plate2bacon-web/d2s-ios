@@ -46,11 +46,11 @@ b2l_metal_accel_start(void)
 		return;
 	}
 	int ui = 1;
-	int d2s_metal = 0;
+	int stub_metal = 0;
 	(void)PE_parse_boot_argn("b2l_metal_ui", &ui, sizeof(ui));
-	(void)PE_parse_boot_argn("metal", &d2s_metal, sizeof(d2s_metal));
-	const char *plugin_name = d2s_metal ? "D2SMetal" : (ui ? "HakiosMetal" : "D2SMetalOff");
-	const char *plugin_class = d2s_metal ? "D2SMetalDevice" : "HakiosMetalDevice";
+	(void)PE_parse_boot_argn("d2s_stub_metal", &stub_metal, sizeof(stub_metal));
+	const char *plugin_name = stub_metal ? "D2SMetal" : (ui ? "HakiosMetal" : "D2SMetalOff");
+	const char *plugin_class = stub_metal ? "D2SMetalDevice" : "HakiosMetalDevice";
 	accel->setName("D2SMetal");
 	accel->setProperty("MetalPluginName", plugin_name);
 	accel->setProperty("MetalPluginClassName", plugin_class);
@@ -63,8 +63,8 @@ b2l_metal_accel_start(void)
 	accel->registerService();
 	b2l_accel = accel;
 	accel->release();
-	IOLog("D2S METAL: IOAcceleratorES published: MetalPluginName %s class %s (metal=%d b2l_metal_ui=%d)\n",
-	    plugin_name, plugin_class, d2s_metal, ui);
+	IOLog("D2S METAL: IOAcceleratorES published: MetalPluginName %s class %s (stub=%d b2l_metal_ui=%d)\n",
+	    plugin_name, plugin_class, stub_metal, ui);
 }
 
 void

@@ -1,0 +1,146 @@
+name: d2s-metalvk-linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [d2s-gpu-only]
+    paths:
+      - ".github/workflows/d2s-metalvk-linux.yml"
+      - "userspace/scion/**"
+      - "tools/metal/**"
+      - "tools/mk-panvk.sh"
+      - "tools/mesa/**"
+
+concurrency:
+  group: d2s-metalvk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  THEOS: ${{ github.workspace }}/../theos
+  TOOLCHAIN_URL: https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
+  SDKS_REPO: https://github.com/theos/sdks.git
+
+jobs:
+  metalvk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ubuntu build dependencies + ldid
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential git curl clang lld llvm python3 python3-venv python3-pip \
+            meson ninja-build bison flex patch xz-utils file pkg-config ca-certificates
+          sudo curl -L --fail --retry 3 -s \
+            "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64" \
+            -o /usr/local/bin/ldid
+          sudo chmod +x /usr/local/bin/ldid
+
+      - name: Cache theos cctools + iPhoneOS16.5.sdk
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-iOSToolchain-x86_64-iPhoneOS16.5-v1
+
+      - name: Fetch theos cctools + iPhoneOS16.5.sdk
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks" /tmp/tc
+          curl -L --fail --retry 3 -s "$TOOLCHAIN_URL" | tar -xJ -C /tmp/tc
+          LD=$(find /tmp/tc -path '*/bin/ld' -type f -o -path '*/bin/ld' -type l | head -1)
+          test -n "$LD"
+          rm -rf "$THEOS/toolchain/linux/iphone"
+          mv "$(dirname "$(dirname "$LD")")" "$THEOS/toolchain/linux/iphone"
+          git init -q sdks && git -C sdks remote add origin "$SDKS_REPO"
+          git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+          git -C sdks fetch -q --depth 1 --filter=blob:none origin HEAD
+          git -C sdks checkout -q FETCH_HEAD
+          mv sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          rm -rf sdks /tmp/tc
+
+      - name: Prepare xnu-deps/host/bin cctools wrappers
+        run: |
+          chmod +x xnu-env.sh xnu-deps/host/bin/* tools/mk-panvk.sh tools/metal/mk-metal2vulkan.sh
+          TC_BIN="$THEOS/toolchain/linux/iphone/bin"
+          HOST_BIN="$PWD/xnu-deps/host/bin"
+          for tool in strip nm install_name_tool otool lipo codesign_allocate; do
+            if [ -x "$TC_BIN/$tool" ]; then
+              ln -sf "$TC_BIN/$tool" "$HOST_BIN/$tool"
+            else
+              CAND=$(find "$TC_BIN" -maxdepth 1 -name "*-$tool" -type f -o -name "*-$tool" -type l | head -1)
+              [ -n "$CAND" ] && ln -sf "$CAND" "$HOST_BIN/$tool"
+            fi
+          done
+          if [ ! -e "$HOST_BIN/xnu-clang++" ]; then
+            cat > "$HOST_BIN/xnu-clang++" <<'WRAP'
+          #!/bin/sh
+          exec "$(dirname "$0")/xnu-clang" -x c++ "$@"
+          WRAP
+            chmod +x "$HOST_BIN/xnu-clang++"
+          fi
+          ls -la "$HOST_BIN"
+
+      - name: Build Mesa PanVK (libvulkan_panfrost.dylib)
+        run: |
+          JOBS=$(nproc) bash tools/mk-panvk.sh ios
+          ls -lh xnu-deps/build/panvk/out/libvulkan_panfrost.dylib
+
+      - name: Build libmetal2vulkan.dylib (iOS arm64)
+        run: |
+          bash tools/metal/mk-metal2vulkan.sh ios
+          ls -lh xnu-deps/build/metal2vulkan/out/ios/libmetal2vulkan.dylib
+
+      - name: Build HakiosMetal.bundle (HakiosMetal + HakiosMetalVK.dylib)
+        run: |
+          set -euo pipefail
+          source ./xnu-env.sh
+          SDK="$THEOS/sdks/iPhoneOS16.5.sdk"
+          CC="$XNUDEPS/host/bin/xnu-clang"
+          CXX="$XNUDEPS/host/bin/xnu-clang++"
+          M2V_OUT="$XNUDEPS/build/metal2vulkan/out/ios"
+          PANVK_OUT="$XNUDEPS/build/panvk/out"
+
+          STAGE="$PWD/out/metalvk"
+          BUNDLE="$STAGE/System/Library/Extensions/HakiosMetal.bundle"
+          LIBDIR="$STAGE/usr/local/lib/d2s-metal"
+          mkdir -p "$BUNDLE" "$LIBDIR"
+
+          W=(-arch arm64 -isysroot "$SDK" -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations)
+          INC=(-Itools/metal -Iuserspace/scion -Iuserspace/scion/metalvk)
+
+          "$CXX" "${W[@]}" "${INC[@]}" -fobjc-arc -std=c++17 -c -o /tmp/hk_main.o userspace/scion/metalvk/HakiosMetalVK.mm
+          "$CC"  "${W[@]}" "${INC[@]}" -c -o /tmp/hk_shown.o userspace/scion/hakios_metal_shown.c
+          "$CXX" "${W[@]}" -bundle -o "$BUNDLE/HakiosMetal" /tmp/hk_main.o /tmp/hk_shown.o \
+            -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -lc++
+
+          "$CXX" "${W[@]}" "${INC[@]}" -fobjc-arc -std=c++17 -c -o /tmp/hk_open.o userspace/scion/metalvk/HakiosMetalVKOpen.mm
+          "$CXX" "${W[@]}" "${INC[@]}" -fobjc-arc -std=c++17 -c -o /tmp/hk_fe.o userspace/scion/metalvk/NativeBridgeMetalFrontend.mm
+          "$CXX" "${W[@]}" -dynamiclib \
+            -install_name /System/Library/Extensions/HakiosMetal.bundle/HakiosMetalVK.dylib \
+            -o "$BUNDLE/HakiosMetalVK.dylib" /tmp/hk_open.o /tmp/hk_fe.o /tmp/hk_shown.o \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -lc++ \
+            -L"$M2V_OUT" -lmetal2vulkan
+
+          cp userspace/scion/HakiosMetal.plist "$BUNDLE/Info.plist"
+          printf "/usr/local/lib/d2s-metal/libvulkan_panfrost.dylib\n" > "$STAGE/System/Library/Extensions/HakiosMetal.icd"
+          printf "DumpPanic\n" > "$STAGE/System/Library/Extensions/HakiosMetal.clients"
+
+          cp "$M2V_OUT/libmetal2vulkan.dylib" "$LIBDIR/libmetal2vulkan.dylib"
+          cp "$PANVK_OUT/libvulkan_panfrost.dylib" "$LIBDIR/libvulkan_panfrost.dylib"
+
+          for bin in "$BUNDLE/HakiosMetal" "$BUNDLE/HakiosMetalVK.dylib" "$LIBDIR/libmetal2vulkan.dylib" "$LIBDIR/libvulkan_panfrost.dylib"; do
+            ldid -S "$bin"
+            "$XNUDEPS/host/bin/otool" -L "$bin"
+          done
+          ls -lh "$BUNDLE" "$LIBDIR"
+
+      - name: Upload HakiosMetalVK + PanVK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: d2s-metalvk-ios165
+          path: |
+            out/metalvk/
+            xnu-deps/build/panvk/ninja-ios.log
