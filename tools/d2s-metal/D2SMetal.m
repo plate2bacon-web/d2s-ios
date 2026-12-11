@@ -801,16 +801,41 @@ struct cb {
 	int encoders, draws;
 };
 
+#define ENC_MAX_BUFS 16
+#define ENC_MAX_TEX  8
+
+typedef struct {
+	double originX, originY, width, height, znear, zfar;
+} D2SViewport;
+
+typedef struct {
+	uint64_t x, y, width, height;
+} D2SScissor;
+
+struct enc_slot {
+	id buf;                         /* retained D2SMetalBuffer, or nil for inline bytes */
+	uint64_t offset;
+	void *bytes;                    /* malloc'd copy from set*Bytes:length:atIndex: */
+	uint64_t length;
+};
+
 struct enc {
 	struct common c;
-	id cb;				/* retained */
-	int type;			/* 0 render, 1 blit, 2 compute */
-	int draws, pipeSets, ended;
-	id pipeline;			/* last set, retained */
-	id color0;			/* render target, retained */
+	id cb;                          /* retained */
+	int type;                       /* 0 render, 1 blit, 2 compute */
+	int draws, pipeSets, ended, cleared;
+	id pipeline;                    /* last set, retained */
+	id color0;                      /* render target, retained */
 	uint64_t load;
 	double clear[4];
-	char seen[96];			/* first pipeline names seen, for the log */
+	int hasViewport, hasScissor;
+	D2SViewport viewport;
+	D2SScissor scissor;
+	struct enc_slot vbuf[ENC_MAX_BUFS];
+	struct enc_slot fbuf[ENC_MAX_BUFS];
+	id vtex[ENC_MAX_TEX];
+	id ftex[ENC_MAX_TEX];
+	char seen[96];                  /* first pipeline names seen, for the log */
 };
 
 static struct cb *cbs(id o) { return (struct cb *)*stateOf(o, K_CB); }
@@ -991,41 +1016,427 @@ encSetPipeline(id self, SEL _cmd, id pipe)
 }
 
 static void
-encDraw(id self, SEL _cmd, uint64_t type, uint64_t start, uint64_t count)
+slotClear(struct enc_slot *sl)
 {
-	(void)_cmd; (void)type; (void)start; (void)count;
-	encs(self)->draws++;
+	[sl->buf release];
+	sl->buf = nil;
+	sl->offset = 0;
+	free(sl->bytes);
+	sl->bytes = NULL;
+	sl->length = 0;
+}
+
+static const uint8_t *
+slotData(const struct enc_slot *sl, uint64_t *avail)
+{
+	*avail = 0;
+	if (sl->bytes != NULL && sl->length > 0) {
+		*avail = sl->length;
+		return (const uint8_t *)sl->bytes;
+	}
+	if (sl->buf != nil && object_getClass(sl->buf) == gBufferClass) {
+		struct buffer *b = buf(sl->buf);
+		const uint8_t *base = (const uint8_t *)(b->plain ? b->plain : b->b.cpu);
+		if (base != NULL && sl->offset < b->length) {
+			*avail = b->length - sl->offset;
+			return base + sl->offset;
+		}
+	}
+	return NULL;
 }
 
 static void
-fillColor(id tex, const double c[4])
+encSetSlotBuf(struct enc_slot *slots, id b, uint64_t offset, uint64_t index)
 {
-	if (object_getClass(tex) != gTextureClass) {
+	if (index >= ENC_MAX_BUFS) {
 		return;
 	}
-	struct texture *t = tex_(tex);
+	struct enc_slot *sl = &slots[index];
+	free(sl->bytes);
+	sl->bytes = NULL;
+	sl->length = 0;
+	if (sl->buf != b) {
+		[sl->buf release];
+		sl->buf = [b retain];
+	}
+	sl->offset = offset;
+}
+
+static void
+encSetSlotOffset(struct enc_slot *slots, uint64_t offset, uint64_t index)
+{
+	if (index < ENC_MAX_BUFS) {
+		slots[index].offset = offset;
+	}
+}
+
+static void
+encSetSlotBytes(struct enc_slot *slots, const void *bytes, uint64_t length, uint64_t index)
+{
+	if (index >= ENC_MAX_BUFS) {
+		return;
+	}
+	struct enc_slot *sl = &slots[index];
+	slotClear(sl);
+	if (bytes != NULL && length > 0 && length <= 65536) {
+		sl->bytes = malloc((size_t)length);
+		if (sl->bytes != NULL) {
+			memcpy(sl->bytes, bytes, (size_t)length);
+			sl->length = length;
+		}
+	}
+}
+
+static void
+encSetViewport(id self, SEL _cmd, D2SViewport vp)
+{
+	(void)_cmd;
+	struct enc *s = encs(self);
+	s->viewport = vp;
+	s->hasViewport = 1;
+}
+
+static void
+encSetViewports(id self, SEL _cmd, const D2SViewport *vps, uint64_t count)
+{
+	(void)_cmd;
+	if (vps != NULL && count > 0) {
+		encSetViewport(self, _cmd, vps[0]);
+	}
+}
+
+static void
+encSetScissor(id self, SEL _cmd, D2SScissor sc)
+{
+	(void)_cmd;
+	struct enc *s = encs(self);
+	s->scissor = sc;
+	s->hasScissor = 1;
+}
+
+static void
+encSetScissors(id self, SEL _cmd, const D2SScissor *scs, uint64_t count)
+{
+	(void)_cmd;
+	if (scs != NULL && count > 0) {
+		encSetScissor(self, _cmd, scs[0]);
+	}
+}
+
+static void encSetVBuf(id self, SEL _cmd, id b, uint64_t off, uint64_t idx) { (void)_cmd; encSetSlotBuf(encs(self)->vbuf, b, off, idx); }
+static void encSetVOff(id self, SEL _cmd, uint64_t off, uint64_t idx) { (void)_cmd; encSetSlotOffset(encs(self)->vbuf, off, idx); }
+static void encSetVBytes(id self, SEL _cmd, const void *bytes, uint64_t len, uint64_t idx) { (void)_cmd; encSetSlotBytes(encs(self)->vbuf, bytes, len, idx); }
+static void encSetVBufs(id self, SEL _cmd, const id *bufs, const uint64_t *offs, NSRange r)
+{
+	(void)_cmd;
+	struct enc *s = encs(self);
+	for (NSUInteger i = 0; i < r.length; i++) {
+		encSetSlotBuf(s->vbuf, bufs ? bufs[i] : nil, offs ? offs[i] : 0, r.location + i);
+	}
+}
+
+static void encSetFBuf(id self, SEL _cmd, id b, uint64_t off, uint64_t idx) { (void)_cmd; encSetSlotBuf(encs(self)->fbuf, b, off, idx); }
+static void encSetFOff(id self, SEL _cmd, uint64_t off, uint64_t idx) { (void)_cmd; encSetSlotOffset(encs(self)->fbuf, off, idx); }
+static void encSetFBytes(id self, SEL _cmd, const void *bytes, uint64_t len, uint64_t idx) { (void)_cmd; encSetSlotBytes(encs(self)->fbuf, bytes, len, idx); }
+static void encSetFBufs(id self, SEL _cmd, const id *bufs, const uint64_t *offs, NSRange r)
+{
+	(void)_cmd;
+	struct enc *s = encs(self);
+	for (NSUInteger i = 0; i < r.length; i++) {
+		encSetSlotBuf(s->fbuf, bufs ? bufs[i] : nil, offs ? offs[i] : 0, r.location + i);
+	}
+}
+
+static void
+encSetTex(id *arr, id t, uint64_t idx)
+{
+	if (idx >= ENC_MAX_TEX) {
+		return;
+	}
+	if (arr[idx] != t) {
+		[arr[idx] release];
+		arr[idx] = [t retain];
+	}
+}
+
+static void encSetVTex(id self, SEL _cmd, id t, uint64_t idx) { (void)_cmd; encSetTex(encs(self)->vtex, t, idx); }
+static void encSetVTexs(id self, SEL _cmd, const id *ts, NSRange r)
+{
+	(void)_cmd;
+	struct enc *s = encs(self);
+	for (NSUInteger i = 0; i < r.length; i++) {
+		encSetTex(s->vtex, ts ? ts[i] : nil, r.location + i);
+	}
+}
+
+static void encSetFTex(id self, SEL _cmd, id t, uint64_t idx) { (void)_cmd; encSetTex(encs(self)->ftex, t, idx); }
+static void encSetFTexs(id self, SEL _cmd, const id *ts, NSRange r)
+{
+	(void)_cmd;
+	struct enc *s = encs(self);
+	for (NSUInteger i = 0; i < r.length; i++) {
+		encSetTex(s->ftex, ts ? ts[i] : nil, r.location + i);
+	}
+}
+
+static void encNoopObj(id self, SEL _cmd, id a) { (void)self; (void)_cmd; (void)a; }
+static void encNoopObjIdx(id self, SEL _cmd, id a, uint64_t i) { (void)self; (void)_cmd; (void)a; (void)i; }
+static void encNoopObjsRng(id self, SEL _cmd, const id *a, NSRange r) { (void)self; (void)_cmd; (void)a; (void)r; }
+static void encNoopU64(id self, SEL _cmd, uint64_t a) { (void)self; (void)_cmd; (void)a; }
+static void encNoopU32(id self, SEL _cmd, uint32_t a) { (void)self; (void)_cmd; (void)a; }
+static void encNoopBlend(id self, SEL _cmd, float r, float g, float b, float a) { (void)self; (void)_cmd; (void)r; (void)g; (void)b; (void)a; }
+
+static float
+d2sHalfToFloat(uint16_t h)
+{
+	uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+	uint32_t exp = (h >> 10) & 0x1fu;
+	uint32_t mant = h & 0x3ffu;
+	uint32_t f;
+	if (exp == 0) {
+		if (mant == 0) {
+			f = sign;
+		} else {
+			exp = 113;
+			while ((mant & 0x400u) == 0) {
+				mant <<= 1;
+				exp--;
+			}
+			f = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
+		}
+	} else if (exp == 31) {
+		f = sign | 0x7f800000u | (mant << 13);
+	} else {
+		f = sign | ((exp + 112) << 23) | (mant << 13);
+	}
+	float out;
+	memcpy(&out, &f, 4);
+	return out;
+}
+
+static int
+d2sFloatFinite(float v)
+{
+	uint32_t u;
+	memcpy(&u, &v, 4);
+	return (u & 0x7f800000u) != 0x7f800000u;
+}
+
+static uint8_t
+d2sClamp8(double v)
+{
+	if (v <= 0.0) return 0;
+	if (v >= 1.0) return 255;
+	return (uint8_t)(v * 255.0 + 0.5);
+}
+
+static void
+fillRectColor(id texObj, uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1, const double c[4])
+{
+	if (texObj == nil || object_getClass(texObj) != gTextureClass) {
+		return;
+	}
+	struct texture *t = tex_(texObj);
 	if (t->bpp != 4 || t->rowBytes == 0) {
 		return;
 	}
+	if (x1 > t->width) x1 = t->width;
+	if (y1 > t->height) y1 = t->height;
+	if (x0 >= x1 || y0 >= y1) {
+		return;
+	}
 	uint8_t px[4];
-	uint8_t r = (uint8_t)(c[0] * 255.0 + 0.5), g = (uint8_t)(c[1] * 255.0 + 0.5);
-	uint8_t b = (uint8_t)(c[2] * 255.0 + 0.5), a = (uint8_t)(c[3] * 255.0 + 0.5);
-	if (t->pixelFormat == 80 || t->pixelFormat == 81) {		/* BGRA8 */
+	uint8_t r = d2sClamp8(c[0]), g = d2sClamp8(c[1]), b = d2sClamp8(c[2]), a = d2sClamp8(c[3]);
+	if (t->pixelFormat == 80 || t->pixelFormat == 81) {             /* BGRA8 */
 		px[0] = b; px[1] = g; px[2] = r; px[3] = a;
-	} else if (t->pixelFormat == 70 || t->pixelFormat == 71) {	/* RGBA8 */
+	} else if (t->pixelFormat == 70 || t->pixelFormat == 71) {      /* RGBA8 */
 		px[0] = r; px[1] = g; px[2] = b; px[3] = a;
 	} else {
 		return;
 	}
+	uint32_t v;
+	memcpy(&v, px, 4);
 	uint8_t *base = texBase(t);
-	for (uint64_t y = 0; y < t->height; y++) {
+	for (uint64_t y = y0; y < y1; y++) {
 		uint32_t *row = (uint32_t *)(base + y * t->rowBytes);
-		uint32_t v;
-		memcpy(&v, px, 4);
-		for (uint64_t x = 0; x < t->width; x++) {
+		for (uint64_t x = x0; x < x1; x++) {
 			row[x] = v;
 		}
 	}
+}
+
+static void
+fillColor(id texObj, const double c[4])
+{
+	if (texObj == nil || object_getClass(texObj) != gTextureClass) {
+		return;
+	}
+	struct texture *t = tex_(texObj);
+	fillRectColor(texObj, 0, 0, t->width, t->height, c);
+}
+
+static void
+encEnsureCleared(struct enc *s)
+{
+	if (s->type == 0 && s->color0 != nil && s->load == 2 && !s->cleared) {
+		fillColor(s->color0, s->clear);
+		s->cleared = 1;
+	}
+}
+
+static int
+tryDecodeColor(const uint8_t *data, uint64_t len, double out[4], const char **how)
+{
+	if (data == NULL || len < 8) {
+		return 0;
+	}
+	if (len >= 16) {
+		float f[4];
+		memcpy(f, data, 16);
+		if (d2sFloatFinite(f[0]) && d2sFloatFinite(f[1]) && d2sFloatFinite(f[2]) && d2sFloatFinite(f[3]) &&
+		    f[0] >= 0.0f && f[0] <= 1.0f && f[1] >= 0.0f && f[1] <= 1.0f &&
+		    f[2] >= 0.0f && f[2] <= 1.0f && f[3] > 0.0f && f[3] <= 1.0f &&
+		    (f[0] > 0.0f || f[1] > 0.0f || f[2] > 0.0f || f[3] > 0.0f)) {
+			out[0] = f[0]; out[1] = f[1]; out[2] = f[2]; out[3] = f[3];
+			*how = "f32x4";
+			return 1;
+		}
+	}
+	uint16_t h[4];
+	memcpy(h, data, 8);
+	float hf[4] = { d2sHalfToFloat(h[0]), d2sHalfToFloat(h[1]), d2sHalfToFloat(h[2]), d2sHalfToFloat(h[3]) };
+	if (d2sFloatFinite(hf[0]) && d2sFloatFinite(hf[1]) && d2sFloatFinite(hf[2]) && d2sFloatFinite(hf[3]) &&
+	    hf[0] >= 0.0f && hf[0] <= 1.0f && hf[1] >= 0.0f && hf[1] <= 1.0f &&
+	    hf[2] >= 0.0f && hf[2] <= 1.0f && hf[3] > 0.0f && hf[3] <= 1.0f) {
+		out[0] = hf[0]; out[1] = hf[1]; out[2] = hf[2]; out[3] = hf[3];
+		*how = "f16x4";
+		return 1;
+	}
+	return 0;
+}
+
+static void
+logSlots(const char *tag, const struct enc_slot *slots)
+{
+	for (int i = 0; i < 8; i++) {
+		uint64_t len = 0;
+		const uint8_t *d = slotData(&slots[i], &len);
+		if (d == NULL) {
+			continue;
+		}
+		uint32_t w[4] = { 0, 0, 0, 0 };
+		size_t cp = len < 16 ? (size_t)len : 16;
+		memcpy(w, d, cp);
+		sayc("  %s[%d] len=%llu %08x %08x %08x %08x", tag, i, (unsigned long long)len, w[0], w[1], w[2], w[3]);
+	}
+}
+
+static void
+encExecuteDraw(struct enc *s, const char *kind, uint64_t prim, uint64_t count, int indexed, uint64_t idxType, uint64_t idxOff)
+{
+	s->draws++;
+	encEnsureCleared(s);
+	if (s->color0 == nil || object_getClass(s->color0) != gTextureClass) {
+		return;
+	}
+	struct texture *t = tex_(s->color0);
+	uint64_t x0 = 0, y0 = 0, x1 = t->width, y1 = t->height;
+	if (s->hasViewport && s->viewport.width > 0 && s->viewport.height > 0) {
+		uint64_t vx0 = s->viewport.originX > 0 ? (uint64_t)s->viewport.originX : 0;
+		uint64_t vy0 = s->viewport.originY > 0 ? (uint64_t)s->viewport.originY : 0;
+		uint64_t vx1 = (uint64_t)(s->viewport.originX + s->viewport.width + 0.5);
+		uint64_t vy1 = (uint64_t)(s->viewport.originY + s->viewport.height + 0.5);
+		if (vx0 > x0) x0 = vx0;
+		if (vy0 > y0) y0 = vy0;
+		if (vx1 < x1) x1 = vx1;
+		if (vy1 < y1) y1 = vy1;
+	}
+	if (s->hasScissor) {
+		uint64_t sx0 = s->scissor.x, sy0 = s->scissor.y;
+		uint64_t sx1 = sx0 + s->scissor.width, sy1 = sy0 + s->scissor.height;
+		if (sx0 > x0) x0 = sx0;
+		if (sy0 > y0) y0 = sy0;
+		if (sx1 < x1) x1 = sx1;
+		if (sy1 < y1) y1 = sy1;
+	}
+
+	double col[4] = { 0, 0, 0, 0 };
+	const char *how = NULL;
+	int colSlot = -1;
+	for (int i = 0; i < 4 && how == NULL; i++) {
+		uint64_t flen = 0;
+		const uint8_t *fd = slotData(&s->fbuf[i], &flen);
+		if (tryDecodeColor(fd, flen, col, &how)) {
+			colSlot = i;
+		}
+	}
+
+	static int drawLogged;
+	if (drawLogged++ < 16) {
+		char nm[80];
+		if (s->pipeline != nil) {
+			pipeNames(s->pipeline, nm, sizeof(nm));
+		} else {
+			snprintf(nm, sizeof(nm), "-");
+		}
+		sayc("draw %s p=%llu n=%llu idx=%d/%llu+%llu rect=%llu,%llu..%llu,%llu pipe=%s",
+		    kind, (unsigned long long)prim, (unsigned long long)count, indexed,
+		    (unsigned long long)idxType, (unsigned long long)idxOff,
+		    (unsigned long long)x0, (unsigned long long)y0,
+		    (unsigned long long)x1, (unsigned long long)y1, nm);
+		logSlots("vb", s->vbuf);
+		logSlots("fb", s->fbuf);
+		if (how != NULL) {
+			sayc("  fill fb[%d] (%s) rgba=%.2f,%.2f,%.2f,%.2f", colSlot, how, col[0], col[1], col[2], col[3]);
+		}
+	}
+
+	if (how != NULL) {
+		fillRectColor(s->color0, x0, y0, x1, y1, col);
+	}
+}
+
+static void
+encDraw(id self, SEL _cmd, uint64_t type, uint64_t start, uint64_t count)
+{
+	(void)_cmd; (void)start;
+	encExecuteDraw(encs(self), "prim", type, count, 0, 0, 0);
+}
+
+static void
+encDrawInst(id self, SEL _cmd, uint64_t type, uint64_t start, uint64_t count, uint64_t inst)
+{
+	(void)_cmd; (void)start; (void)inst;
+	encExecuteDraw(encs(self), "primI", type, count, 0, 0, 0);
+}
+
+static void
+encDrawInstBase(id self, SEL _cmd, uint64_t type, uint64_t start, uint64_t count, uint64_t inst, uint64_t baseInst)
+{
+	(void)_cmd; (void)start; (void)inst; (void)baseInst;
+	encExecuteDraw(encs(self), "primIB", type, count, 0, 0, 0);
+}
+
+static void
+encDrawIndexed(id self, SEL _cmd, uint64_t type, uint64_t count, uint64_t idxType, id idxBuf, uint64_t idxOff)
+{
+	(void)_cmd; (void)idxBuf;
+	encExecuteDraw(encs(self), "idx", type, count, 1, idxType, idxOff);
+}
+
+static void
+encDrawIndexedInst(id self, SEL _cmd, uint64_t type, uint64_t count, uint64_t idxType, id idxBuf, uint64_t idxOff, uint64_t inst)
+{
+	(void)_cmd; (void)idxBuf; (void)inst;
+	encExecuteDraw(encs(self), "idxI", type, count, 1, idxType, idxOff);
+}
+
+static void
+encDrawIndexedInstBase(id self, SEL _cmd, uint64_t type, uint64_t count, uint64_t idxType, id idxBuf, uint64_t idxOff,
+    uint64_t inst, int64_t baseVert, uint64_t baseInst)
+{
+	(void)_cmd; (void)idxBuf; (void)inst; (void)baseVert; (void)baseInst;
+	encExecuteDraw(encs(self), "idxIB", type, count, 1, idxType, idxOff);
 }
 
 static void
@@ -1037,9 +1448,7 @@ encEnd(id self, SEL _cmd)
 		return;
 	}
 	s->ended = 1;
-	if (s->type == 0 && s->color0 != nil && s->load == 2) {
-		fillColor(s->color0, s->clear);
-	}
+	encEnsureCleared(s);
 	static int logged;
 	if (logged++ < 40) {
 		struct texture *t = s->color0 && object_getClass(s->color0) == gTextureClass ? tex_(s->color0) : NULL;
@@ -1058,6 +1467,14 @@ encDealloc(id self, SEL _cmd)
 	(void)_cmd;
 	struct enc *s = encs(self);
 	if (s != NULL) {
+		for (int i = 0; i < ENC_MAX_BUFS; i++) {
+			slotClear(&s->vbuf[i]);
+			slotClear(&s->fbuf[i]);
+		}
+		for (int i = 0; i < ENC_MAX_TEX; i++) {
+			[s->vtex[i] release];
+			[s->ftex[i] release];
+		}
 		[s->cb release];
 		[s->pipeline release];
 		[s->color0 release];
@@ -1225,10 +1642,42 @@ d2sMetalLoad(void)
 	}
 	static const char *const rep_[] = { "MTLRenderCommandEncoder", "MTLCommandEncoder", NULL };
 	if ((gRenderEncClass = makeClass("D2SMetalRenderEncoder", "_MTLCommandEncoder", rep_, K_ENC)) != Nil) {
-		addEncoderMethods(gRenderEncClass);
-		class_addMethod(gRenderEncClass, sel_registerName("setRenderPipelineState:"), (IMP)encSetPipeline, "v@:@");
-		class_addMethod(gRenderEncClass, sel_registerName("drawPrimitives:vertexStart:vertexCount:"), (IMP)encDraw, "v@:QQQ");
-		finishClass(gRenderEncClass, K_ENC);
+		Class r = gRenderEncClass;
+		addEncoderMethods(r);
+		class_addMethod(r, sel_registerName("setRenderPipelineState:"), (IMP)encSetPipeline, "v@:@");
+		class_addMethod(r, sel_registerName("setViewport:"), (IMP)encSetViewport, "v@:{?=dddddd}");
+		class_addMethod(r, sel_registerName("setViewports:count:"), (IMP)encSetViewports, "v@:r^{?=dddddd}Q");
+		class_addMethod(r, sel_registerName("setScissorRect:"), (IMP)encSetScissor, "v@:{?=QQQQ}");
+		class_addMethod(r, sel_registerName("setScissorRects:count:"), (IMP)encSetScissors, "v@:r^{?=QQQQ}Q");
+		class_addMethod(r, sel_registerName("setVertexBuffer:offset:atIndex:"), (IMP)encSetVBuf, "v@:@QQ");
+		class_addMethod(r, sel_registerName("setVertexBufferOffset:atIndex:"), (IMP)encSetVOff, "v@:QQ");
+		class_addMethod(r, sel_registerName("setVertexBytes:length:atIndex:"), (IMP)encSetVBytes, "v@:r^vQQ");
+		class_addMethod(r, sel_registerName("setVertexBuffers:offsets:withRange:"), (IMP)encSetVBufs, "v@:r^@r^Q{_NSRange=QQ}");
+		class_addMethod(r, sel_registerName("setFragmentBuffer:offset:atIndex:"), (IMP)encSetFBuf, "v@:@QQ");
+		class_addMethod(r, sel_registerName("setFragmentBufferOffset:atIndex:"), (IMP)encSetFOff, "v@:QQ");
+		class_addMethod(r, sel_registerName("setFragmentBytes:length:atIndex:"), (IMP)encSetFBytes, "v@:r^vQQ");
+		class_addMethod(r, sel_registerName("setFragmentBuffers:offsets:withRange:"), (IMP)encSetFBufs, "v@:r^@r^Q{_NSRange=QQ}");
+		class_addMethod(r, sel_registerName("setVertexTexture:atIndex:"), (IMP)encSetVTex, "v@:@Q");
+		class_addMethod(r, sel_registerName("setVertexTextures:withRange:"), (IMP)encSetVTexs, "v@:r^@{_NSRange=QQ}");
+		class_addMethod(r, sel_registerName("setFragmentTexture:atIndex:"), (IMP)encSetFTex, "v@:@Q");
+		class_addMethod(r, sel_registerName("setFragmentTextures:withRange:"), (IMP)encSetFTexs, "v@:r^@{_NSRange=QQ}");
+		class_addMethod(r, sel_registerName("setFragmentSamplerState:atIndex:"), (IMP)encNoopObjIdx, "v@:@Q");
+		class_addMethod(r, sel_registerName("setFragmentSamplerStates:withRange:"), (IMP)encNoopObjsRng, "v@:r^@{_NSRange=QQ}");
+		class_addMethod(r, sel_registerName("setVertexSamplerState:atIndex:"), (IMP)encNoopObjIdx, "v@:@Q");
+		class_addMethod(r, sel_registerName("setVertexSamplerStates:withRange:"), (IMP)encNoopObjsRng, "v@:r^@{_NSRange=QQ}");
+		class_addMethod(r, sel_registerName("setDepthStencilState:"), (IMP)encNoopObj, "v@:@");
+		class_addMethod(r, sel_registerName("setCullMode:"), (IMP)encNoopU64, "v@:Q");
+		class_addMethod(r, sel_registerName("setFrontFacingWinding:"), (IMP)encNoopU64, "v@:Q");
+		class_addMethod(r, sel_registerName("setTriangleFillMode:"), (IMP)encNoopU64, "v@:Q");
+		class_addMethod(r, sel_registerName("setBlendColorRed:green:blue:alpha:"), (IMP)encNoopBlend, "v@:ffff");
+		class_addMethod(r, sel_registerName("setStencilReferenceValue:"), (IMP)encNoopU32, "v@:I");
+		class_addMethod(r, sel_registerName("drawPrimitives:vertexStart:vertexCount:"), (IMP)encDraw, "v@:QQQ");
+		class_addMethod(r, sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:"), (IMP)encDrawInst, "v@:QQQQ");
+		class_addMethod(r, sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"), (IMP)encDrawInstBase, "v@:QQQQQ");
+		class_addMethod(r, sel_registerName("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), (IMP)encDrawIndexed, "v@:QQQ@Q");
+		class_addMethod(r, sel_registerName("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"), (IMP)encDrawIndexedInst, "v@:QQQ@QQ");
+		class_addMethod(r, sel_registerName("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:"), (IMP)encDrawIndexedInstBase, "v@:QQQ@QQqQ");
+		finishClass(r, K_ENC);
 	}
 	static const char *const bep[] = { "MTLBlitCommandEncoder", "MTLCommandEncoder", NULL };
 	if ((gBlitEncClass = makeClass("D2SMetalBlitEncoder", "_MTLCommandEncoder", bep, K_ENC)) != Nil) {
