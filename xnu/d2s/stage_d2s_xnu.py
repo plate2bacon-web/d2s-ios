@@ -223,6 +223,66 @@ def apply_linux_host_compat(xnu_dir: Path) -> None:
         oskext.write_text(ok_txt, encoding="utf-8")
 
 
+
+def apply_d2s_psci_idle(xnu_dir: Path) -> None:
+    cpu_c = xnu_dir / "osfmk" / "arm64" / "cpu.c"
+    txt = cpu_c.read_text(encoding="utf-8")
+
+    tunable_anchor = 'TUNABLE(unsigned int, wfi, "wfi", 1);'
+    assert tunable_anchor in txt, "Failed to find wfi TUNABLE in osfmk/arm64/cpu.c"
+    psci_helpers = tunable_anchor + """
+
+/* D2S Stage 1 PSCI_CPU_SUSPEND (Standby, StateType=0) when display is off. */
+TUNABLE(unsigned int, d2s_psci_idle, "d2s_psci_idle", 0);
+TUNABLE(uint32_t, d2s_psci_param, "d2s_psci_param", 0);
+extern volatile int d2s_display_off;
+static volatile int d2s_psci_probed = 0;
+
+static inline int64_t
+d2s_psci_smc(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+\tregister uint64_t x0 __asm__("x0") = fid;
+\tregister uint64_t x1 __asm__("x1") = a1;
+\tregister uint64_t x2 __asm__("x2") = a2;
+\tregister uint64_t x3 __asm__("x3") = a3;
+\t__asm__ volatile(
+\t\t"smc #0"
+\t\t: "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+\t\t:
+\t\t: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+\t\t  "x12", "x13", "x14", "x15", "x16", "x17", "memory"
+\t);
+\treturn (int64_t)x0;
+}
+"""
+    txt = txt.replace(tunable_anchor, psci_helpers, 1)
+
+    wfi_anchor = "#if HAS_RETENTION_STATE\n\t\tarm64_retention_wfi();\n#else\n\t\t__builtin_arm_wfi();\n#endif"
+    assert wfi_anchor in txt, "Failed to find __builtin_arm_wfi block in osfmk/arm64/cpu.c"
+    wfi_replacement = """#if HAS_RETENTION_STATE
+\t\tarm64_retention_wfi();
+#else
+\t\tif (d2s_psci_idle == 1 && d2s_display_off != 0) {
+\t\t\tif (!d2s_psci_probed) {
+\t\t\t\td2s_psci_probed = 1;
+\t\t\t\tint64_t feat = d2s_psci_smc(0x8400000aULL, 0xc4000001ULL, 0, 0);
+\t\t\t\tkprintf("D2S PSCI: CPU_SUSPEND features=0x%llx\\n", (unsigned long long)feat);
+\t\t\t}
+\t\t\tuint64_t state = (uint64_t)(d2s_psci_param & ~(1u << 16));
+\t\t\tint64_t rc = d2s_psci_smc(0xc4000001ULL, state, 0, 0);
+\t\t\tif (rc != 0) {
+\t\t\t\tkprintf("D2S PSCI: CPU_SUSPEND rc=%lld, fallback to wfi\\n", (long long)rc);
+\t\t\t\td2s_psci_idle = 0;
+\t\t\t\t__builtin_arm_wfi();
+\t\t\t}
+\t\t} else {
+\t\t\t__builtin_arm_wfi();
+\t\t}
+#endif"""
+    txt = txt.replace(wfi_anchor, wfi_replacement, 1)
+    cpu_c.write_text(txt, encoding="utf-8", newline="\n")
+    print("[*] Applied D2S Stage 1 PSCI_CPU_SUSPEND idle hook to osfmk/arm64/cpu.c")
+
 def stage_tree(git_bin: str, repo_root: Path, xnu_dir: Path, verify_only_local: bool = False) -> None:
     patches_dir = repo_root / "xnu" / "patches"
     d2s_dir = repo_root / "xnu" / "d2s"
@@ -268,6 +328,7 @@ def stage_tree(git_bin: str, repo_root: Path, xnu_dir: Path, verify_only_local: 
 
     # 5b. Apply Scion cross-platform Linux/macOS host build compatibility fixes
     apply_linux_host_compat(xnu_dir)
+    apply_d2s_psci_idle(xnu_dir)
 
     # 6. Verify every file listed in conf/files* exists (excluding external OSS fetched by 0019/0020/0026 when verify_only_local=True)
     print("[*] Step 6: Auditing conf/files* manifests for missing source files...")
