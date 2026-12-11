@@ -85,7 +85,15 @@ jobs:
 
       - name: Build Mesa PanVK (libvulkan_panfrost.dylib)
         run: |
-          JOBS=$(nproc) bash tools/mk-panvk.sh ios
+          if ! JOBS=$(nproc) bash tools/mk-panvk.sh ios; then
+            echo "=== meson-setup.log ==="
+            cat xnu-deps/build/panvk/meson-setup.log 2>/dev/null || true
+            echo "=== meson-log.txt (tail) ==="
+            tail -n 80 xnu-deps/build/panvk/build/meson-logs/meson-log.txt 2>/dev/null || true
+            echo "=== ninja-ios.log (tail) ==="
+            tail -n 120 xnu-deps/build/panvk/ninja-ios.log 2>/dev/null || true
+            exit 1
+          fi
           ls -lh xnu-deps/build/panvk/out/libvulkan_panfrost.dylib
 
       - name: Build libmetal2vulkan.dylib (iOS arm64)
@@ -138,9 +146,12 @@ jobs:
           ls -lh "$BUNDLE" "$LIBDIR"
 
       - name: Upload HakiosMetalVK + PanVK artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: d2s-metalvk-ios165
           path: |
             out/metalvk/
+            xnu-deps/build/panvk/meson-setup.log
             xnu-deps/build/panvk/ninja-ios.log
+            xnu-deps/build/panvk/build/meson-logs/meson-log.txt
