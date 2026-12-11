@@ -217,6 +217,7 @@ public:
 	bool          fDirty;
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
 	bool          fPowerOff;      /* RequestPowerChange(0) */
+	void wakeVsync(uint32_t us) { if (fVsync != NULL) { fVsync->setTimeoutUS(us); } }
 	uint32_t      fFadeStep;      /* fade-out steps done while off */
 	IOLock       *fPresentLock;   /* one panel copy at a time */
 	uint64_t      fLastPresent;   /* mach_absolute_time of the last copy */
@@ -1125,8 +1126,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				wakeTimer = !off;
 			}
 			IOLockUnlock(fFB->fLock);
-			if (wakeTimer && fFB->fVsync != NULL) {
-				fFB->fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+			if (wakeTimer) {
+				fFB->wakeVsync(SWEET_FB_VSYNC_US);
 			}
 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
 		}
