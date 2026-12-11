@@ -66,7 +66,7 @@ jobs:
           chmod +x xnu-env.sh xnu-deps/host/bin/* tools/mk-panvk.sh tools/metal/mk-metal2vulkan.sh
           TC_BIN="$THEOS/toolchain/linux/iphone/bin"
           HOST_BIN="$PWD/xnu-deps/host/bin"
-          for tool in strip nm install_name_tool otool lipo codesign_allocate; do
+          for tool in strip nm install_name_tool otool lipo libtool nmedit codesign_allocate; do
             if [ -x "$TC_BIN/$tool" ]; then
               ln -sf "$TC_BIN/$tool" "$HOST_BIN/$tool"
             else
@@ -74,6 +74,13 @@ jobs:
               [ -n "$CAND" ] && ln -sf "$CAND" "$HOST_BIN/$tool"
             fi
           done
+          if [ -x "$TC_BIN/ld" ]; then
+            ln -sf "$TC_BIN/ld" "$HOST_BIN/ld64"
+          else
+            CAND=$(find "$TC_BIN" -maxdepth 1 -name "*-ld" -type f -o -name "*-ld" -type l | head -1)
+            [ -n "$CAND" ] && ln -sf "$CAND" "$HOST_BIN/ld64"
+          fi
+          test -x "$HOST_BIN/ld64" 
           if [ ! -e "$HOST_BIN/xnu-clang++" ]; then
             cat > "$HOST_BIN/xnu-clang++" <<'WRAP'
           #!/bin/sh
@@ -85,7 +92,7 @@ jobs:
 
       - name: Build Mesa PanVK (libvulkan_panfrost.dylib)
         run: |
-          if ! JOBS=$(nproc) bash tools/mk-panvk.sh ios; then
+          if ! IPHONEOS_DEPLOYMENT_TARGET=16.0 JOBS=$(nproc) bash tools/mk-panvk.sh ios; then
             echo "=== meson-setup.log ==="
             cat xnu-deps/build/panvk/meson-setup.log 2>/dev/null || true
             echo "=== meson-log.txt (tail) ==="
