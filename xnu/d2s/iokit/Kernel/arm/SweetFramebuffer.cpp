@@ -510,6 +510,8 @@ AppleCLCD::start(IOService *provider)
 	return true;
 }
 
+extern "C" volatile int d2s_display_off = 0;
+
 void
 AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -523,6 +525,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	};
 
 	IOLockLock(fb->fLock);
+	if (fb->fPowerOff && fb->fFadeStep != 0) {
+		IOLockUnlock(fb->fLock);
+		sender->setTimeoutUS(500000);
+		return;
+	}
 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
@@ -1108,13 +1115,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				break;
 			}
 #endif
+			bool wakeTimer = false;
 			IOLockLock(fFB->fLock);
 			if (off != fFB->fPowerOff) {
 				fFB->fPowerOff = off;
+				d2s_display_off = off ? 1 : 0;
 				fFB->fFadeStep = 0;
-				fFB->fDirty = true;     /* on: redraw the latest frame */
+				fFB->fDirty = true;	/* on: redraw the latest frame */
+				wakeTimer = !off;
 			}
 			IOLockUnlock(fFB->fLock);
+			if (wakeTimer && fFB->fVsync != NULL) {
+				fFB->fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+			}
 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
 		}
 		break;

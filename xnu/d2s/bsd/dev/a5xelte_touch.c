@@ -26,6 +26,7 @@ static vm_offset_t a5_touch_bus;
 static vm_offset_t a5_touch_alive;
 static vm_offset_t a5_touch_hsi;
 static int a5_touch_sleep;
+extern volatile int d2s_display_off;
 static bool a5_touch_active[5];
 static uint16_t a5_touch_x[5], a5_touch_y[5];
 
@@ -930,6 +931,9 @@ s8ts_report(const uint8_t *ev)
 static void
 s8ts_wait(unsigned ms)
 {
+	if (d2s_display_off && ms < 250) {
+		ms = 250;
+	}
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&s8ts_sleep, THREAD_UNINT, deadline);
@@ -1489,6 +1493,9 @@ static int d2s_spen_sleep;
 static void
 d2s_spen_wait(unsigned ms)
 {
+	if (d2s_display_off && ms < 250) {
+		ms = 250;
+	}
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&d2s_spen_sleep, THREAD_UNINT, deadline);
